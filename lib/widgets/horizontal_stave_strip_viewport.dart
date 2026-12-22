@@ -1,0 +1,940 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/physics.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/practice_section.dart';
+import '../rendering/stave_strip_framing.dart';
+
+/// Camera state driving [_HorizontalStaveStripPainter] with zero widget rebuilds during scroll/zoom.
+class _StripCamera extends ChangeNotifier {
+  double zoom = 1.0;
+  double scrollX = 0.0;
+  double panY = 0.0;
+
+  void update({required double zoom, required double scrollX, required double panY}) {
+    if (this.zoom == zoom && this.scrollX == scrollX && this.panY == panY) return;
+    this.zoom = zoom;
+    this.scrollX = scrollX;
+    this.panY = panY;
+    notifyListeners();
+  }
+}
+
+/// 120 FPS continuous horizontal stave-strip viewport that slices `.cmusic` pages
+/// by stave and appends them horizontally left-to-right with live padding support,
+/// pinch-to-zoom, practice-section auto-looping, and smooth microphone auto-scroll.
+class HorizontalStaveStripViewport extends StatefulWidget {
+  final List<StaveStripSegment> segments;
+  final List<ScoreBeatEvent> timeline;
+  final int? activeEventIndex;
+  final bool showPlayedNoteBoxes;
+  final Set<int> matchedEventIndices;
+  final Set<int> skippedEventIndices;
+  final PracticeSection? activeSection;
+  final StripPosition? pickingStartAnchor;
+  final bool isPickingPoint;
+  final ValueChanged<StripPosition>? onStripPointPicked;
+  final VoidCallback? onSectionLoopWrapped;
+  final ValueListenable<int> imageVersion;
+  final ui.Image? Function(int pageIndex) imageForPage;
+  final void Function(int pageIndex) requestPage;
+  final VoidCallback onCenterTap;
+  final ValueChanged<bool> onInteractionChanged;
+  final void Function(int segmentIndex, int pageIndex) onPositionChanged;
+  final ValueChanged<int> onManualScrollToEvent;
+
+  const HorizontalStaveStripViewport({
+    super.key,
+    required this.segments,
+    required this.timeline,
+    required this.activeEventIndex,
+    this.showPlayedNoteBoxes = false,
+    this.matchedEventIndices = const {},
+    this.skippedEventIndices = const {},
+    this.activeSection,
+    this.pickingStartAnchor,
+    this.isPickingPoint = false,
+    this.onStripPointPicked,
+    this.onSectionLoopWrapped,
+    required this.imageVersion,
+    required this.imageForPage,
+    required this.requestPage,
+    required this.onCenterTap,
+    required this.onInteractionChanged,
+    required this.onPositionChanged,
+    required this.onManualScrollToEvent,
+  });
+
+  @override
+  State<HorizontalStaveStripViewport> createState() => HorizontalStaveStripViewportState();
+}
+
+class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewport>
+    with TickerProviderStateMixin {
+  static const double _staveGap = 4.0;
+  static const double _minZoom = 1.0;
+  static const double _maxZoom = 4.0;
+  static const double _playheadViewportFrac = 0.28;
+
+  final _StripCamera _camera = _StripCamera();
+
+  double _gestureStartZoom = 1.0;
+  double _gestureDocAnchorX = 0.0;
+  double _gestureDocAnchorY = 0.0;
+  double _gestureStartScrollX = 0.0;
+  bool _draggedForward = false;
+  bool _flingMovingForward = false;
+  bool _wasPinching = false;
+  Offset? _doubleTapPos;
+
+  Size _layoutViewport = Size.zero;
+  List<StaveStripSegment>? _layoutSegments;
+  List<double> _segLefts = const [];
+  List<double> _segWidths = const [];
+  List<double> _segTops = const [];
+  List<double> _segHeights = const [];
+  double _baseTotalWidth = 0.0;
+  int _reportedSegIndex = 0;
+
+  late final AnimationController _flingController;
+  AnimationController? _scrollAnimController;
+
+  @override
+  void initState() {
+    super.initState();
+    _flingController = AnimationController.unbounded(vsync: this)
+      ..addListener(_onFlingTick)
+      ..addStatusListener((status) {
+        if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+          widget.onInteractionChanged(false);
+          _syncManualEventReport();
+        }
+      });
+  }
+
+  @override
+  void didUpdateWidget(covariant HorizontalStaveStripViewport oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.segments, widget.segments)) {
+      _layoutSegments = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _flingController.dispose();
+    _scrollAnimController?.dispose();
+    _camera.dispose();
+    super.dispose();
+  }
+
+  void _stopAnimations() {
+    if (_flingController.isAnimating) _flingController.stop();
+    if (_scrollAnimController?.isAnimating == true) _scrollAnimController!.stop();
+  }
+
+  double _maxScrollX(double zoom) =>
+      math.max(0.0, _baseTotalWidth * zoom - _layoutViewport.width);
+
+  double _maxPanY(double zoom) =>
+      math.max(0.0, _layoutViewport.height * (zoom - 1.0));
+
+  double? _docXForPosition(StripPosition pos) {
+    if (_segLefts.isEmpty) return null;
+    final s = pos.segmentIndex.clamp(0, _segLefts.length - 1);
+    return _segLefts[s] + pos.fracX.clamp(0.0, 1.0) * _segWidths[s];
+  }
+
+  (double startScrollX, double endScrollX)? _activeLoopScrollBounds(double zoom) {
+    final sec = widget.activeSection;
+    if (sec == null || _segLefts.isEmpty || _layoutViewport.isEmpty) return null;
+    final startDocX = _docXForPosition(sec.start);
+    final endDocX = _docXForPosition(sec.end);
+    if (startDocX == null || endDocX == null) return null;
+    final maxX = _maxScrollX(zoom);
+    final offset = _layoutViewport.width * _playheadViewportFrac;
+    final startScroll = (startDocX * zoom - offset).clamp(0.0, maxX);
+    final endScroll = (endDocX * zoom - offset).clamp(0.0, maxX);
+    return (startScroll, math.max(startScroll, endScroll));
+  }
+
+  void _ensureLayout(Size viewport) {
+    if (_layoutViewport == viewport && identical(_layoutSegments, widget.segments)) {
+      return;
+    }
+
+    // Preserve current reading position (segment + horizontal fraction) across padding changes/rotations.
+    int? anchorSeg;
+    double anchorFracX = 0.0;
+    if (_segLefts.isNotEmpty && _layoutViewport.width > 0) {
+      final probeDocX = (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
+      int s = 0;
+      for (var i = 0; i < _segLefts.length; i++) {
+        if (_segLefts[i] <= probeDocX) {
+          s = i;
+        } else {
+          break;
+        }
+      }
+      anchorSeg = s;
+      anchorFracX = ((probeDocX - _segLefts[s]) / math.max(1.0, _segWidths[s])).clamp(0.0, 1.0);
+    }
+
+    _layoutViewport = viewport;
+    _layoutSegments = widget.segments;
+
+    final segs = widget.segments;
+    final n = segs.length;
+    if (n == 0) {
+      _segLefts = const [];
+      _segWidths = const [];
+      _segTops = const [];
+      _segHeights = const [];
+      _baseTotalWidth = 0.0;
+      return;
+    }
+
+    final vh = math.max(1.0, viewport.height);
+    final cropHeights = segs.map((s) => s.cropHeight).toList()..sort();
+    final medianCropH = math.max(1.0, cropHeights[cropHeights.length ~/ 2]);
+    final refScale = vh / medianCropH;
+
+    final lefts = List<double>.filled(n, 0.0);
+    final widths = List<double>.filled(n, 0.0);
+    final tops = List<double>.filled(n, 0.0);
+    final heights = List<double>.filled(n, 0.0);
+
+    double x = 0.0;
+    for (var i = 0; i < n; i++) {
+      final seg = segs[i];
+      // Keep notehead size consistent while guaranteeing every stave fits vertically.
+      final scale = math.min(vh / seg.cropHeight, refScale * 1.15);
+      final h = seg.cropHeight * scale;
+      final w = seg.cropWidth * scale;
+      lefts[i] = x;
+      widths[i] = w;
+      heights[i] = h;
+      tops[i] = (vh - h) / 2.0;
+      x += w + _staveGap;
+    }
+
+    _segLefts = lefts;
+    _segWidths = widths;
+    _segTops = tops;
+    _segHeights = heights;
+    _baseTotalWidth = math.max(0.0, x - _staveGap);
+
+    final z = _camera.zoom;
+    double nextScrollX = _camera.scrollX;
+    if (anchorSeg != null && anchorSeg < _segLefts.length) {
+      final newDocX = _segLefts[anchorSeg] + anchorFracX * _segWidths[anchorSeg];
+      nextScrollX = newDocX * z - viewport.width * _playheadViewportFrac;
+    }
+    _camera.update(
+      zoom: z,
+      scrollX: nextScrollX.clamp(0.0, _maxScrollX(z)),
+      panY: _camera.panY.clamp(0.0, _maxPanY(z)),
+    );
+  }
+
+  /// Return the current playhead reading position as a padding-independent [StripPosition].
+  StripPosition getCurrentPlayheadPosition() {
+    if (_segLefts.isEmpty || _layoutViewport.isEmpty) {
+      return const StripPosition(segmentIndex: 0, fracX: 0.0);
+    }
+    final probeDocX =
+        (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
+    return _stripPositionForDocX(probeDocX);
+  }
+
+  StripPosition _stripPositionForDocX(double docX) {
+    if (_segLefts.isEmpty) {
+      return const StripPosition(segmentIndex: 0, fracX: 0.0);
+    }
+    int lo = 0;
+    int hi = _segLefts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      if (_segLefts[mid] <= docX) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    final frac = ((docX - _segLefts[lo]) / math.max(1.0, _segWidths[lo])).clamp(0.0, 1.0);
+    return StripPosition(segmentIndex: lo, fracX: frac);
+  }
+
+  /// Scroll the strip so [pos] sits cleanly at the playhead reading position.
+  void scrollToPosition(StripPosition pos, {bool animate = true}) {
+    final docX = _docXForPosition(pos);
+    if (docX == null || _layoutViewport.isEmpty) return;
+    _stopAnimations();
+    final z = _camera.zoom;
+    final targetX = (docX * z - _layoutViewport.width * _playheadViewportFrac)
+        .clamp(0.0, _maxScrollX(z));
+    if (!animate) {
+      _camera.update(zoom: z, scrollX: targetX, panY: _camera.panY);
+      _updateVisibleSegmentReport();
+      return;
+    }
+    _animateCameraTo(
+      targetZoom: z,
+      targetScrollX: targetX,
+      targetPanY: _camera.panY,
+      duration: const Duration(milliseconds: 260),
+    );
+  }
+
+  /// Jump or smoothly animate the strip to the start of [segmentIndex].
+  void jumpToSegment(int segmentIndex, {bool animate = false}) {
+    if (_segLefts.isEmpty || _layoutViewport.isEmpty) return;
+    _stopAnimations();
+    final idx = segmentIndex.clamp(0, _segLefts.length - 1);
+    final z = _camera.zoom;
+    final targetX = (_segLefts[idx] * z).clamp(0.0, _maxScrollX(z));
+    _reportedSegIndex = idx;
+    if (!animate) {
+      _camera.update(zoom: z, scrollX: targetX, panY: _camera.panY);
+      return;
+    }
+    _animateCameraTo(targetZoom: z, targetScrollX: targetX, targetPanY: _camera.panY);
+  }
+
+  /// Smoothly scroll the horizontal strip so [event] sits comfortably at ~28% from the left edge.
+  void scrollToEvent(ScoreBeatEvent event, {bool animate = true}) {
+    if (_segLefts.isEmpty || _layoutViewport.isEmpty) return;
+    if (event.segmentIndex < 0 || event.segmentIndex >= _segLefts.length) return;
+    _stopAnimations();
+    final z = _camera.zoom;
+    final docX = _segLefts[event.segmentIndex] +
+        event.segmentFracX * _segWidths[event.segmentIndex];
+    final targetX = (docX * z - _layoutViewport.width * _playheadViewportFrac)
+        .clamp(0.0, _maxScrollX(z));
+    if (!animate) {
+      _camera.update(zoom: z, scrollX: targetX, panY: _camera.panY);
+      _updateVisibleSegmentReport();
+      return;
+    }
+    _animateCameraTo(
+      targetZoom: z,
+      targetScrollX: targetX,
+      targetPanY: _camera.panY,
+      duration: const Duration(milliseconds: 280),
+    );
+  }
+
+  /// Return inclusive `(firstEventIndex, lastEventIndex)` for timeline events currently visible on screen.
+  (int, int)? getVisibleEventBounds() {
+    final timeline = widget.timeline;
+    if (timeline.isEmpty || _segLefts.isEmpty || _layoutViewport.isEmpty) return null;
+    final visLeftDocX = _camera.scrollX / _camera.zoom;
+    final visRightDocX = (_camera.scrollX + _layoutViewport.width) / _camera.zoom;
+    int? first;
+    int? last;
+    for (var i = 0; i < timeline.length; i++) {
+      final ev = timeline[i];
+      if (ev.segmentIndex < 0 || ev.segmentIndex >= _segLefts.length) continue;
+      final evDocX = _segLefts[ev.segmentIndex] + ev.segmentFracX * _segWidths[ev.segmentIndex];
+      if (evDocX >= visLeftDocX && evDocX <= visRightDocX) {
+        first ??= i;
+        last = i;
+      }
+    }
+    if (first == null || last == null) return null;
+    return (first, last);
+  }
+
+  /// Return the document X coordinate of [event] in the current strip layout.
+  double? docXForEvent(ScoreBeatEvent event) {
+    if (_segLefts.isEmpty ||
+        event.segmentIndex < 0 ||
+        event.segmentIndex >= _segLefts.length) {
+      return null;
+    }
+    return _segLefts[event.segmentIndex] +
+        event.segmentFracX * _segWidths[event.segmentIndex];
+  }
+
+  /// Smoothly position the strip directly at fractional event index [fractionalEventIndex]
+  /// (used for silky-smooth continuous scrolling during audio playback).
+  void scrollToFractionalEvent(double fractionalEventIndex) {
+    final timeline = widget.timeline;
+    if (timeline.isEmpty || _segLefts.isEmpty || _layoutViewport.isEmpty) return;
+    _stopAnimations();
+    final clamped = fractionalEventIndex.clamp(0.0, (timeline.length - 1).toDouble());
+    final lo = clamped.floor();
+    final hi = math.min(timeline.length - 1, lo + 1);
+    final t = clamped - lo;
+    final loDocX = docXForEvent(timeline[lo]);
+    final hiDocX = docXForEvent(timeline[hi]);
+    if (loDocX == null || hiDocX == null) return;
+    final docX = ui.lerpDouble(loDocX, hiDocX, t)!;
+    final z = _camera.zoom;
+    final targetX = (docX * z - _layoutViewport.width * _playheadViewportFrac)
+        .clamp(0.0, _maxScrollX(z));
+    _camera.update(zoom: z, scrollX: targetX, panY: _camera.panY);
+    _updateVisibleSegmentReport();
+  }
+
+  /// Find the [ScoreBeatEvent] closest to the current playhead position on screen.
+  int findClosestEventAtPlayhead() {
+    final timeline = widget.timeline;
+    if (timeline.isEmpty || _segLefts.isEmpty || _layoutViewport.isEmpty) return 0;
+    final probeDocX =
+        (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
+    int bestIdx = 0;
+    double bestDist = double.infinity;
+    for (var i = 0; i < timeline.length; i++) {
+      final ev = timeline[i];
+      if (ev.segmentIndex < 0 || ev.segmentIndex >= _segLefts.length) continue;
+      final evDocX = _segLefts[ev.segmentIndex] + ev.segmentFracX * _segWidths[ev.segmentIndex];
+      final d = (evDocX - probeDocX).abs();
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  void _wrapToSectionStart() {
+    final sec = widget.activeSection;
+    if (sec == null) return;
+    _stopAnimations();
+    widget.onInteractionChanged(false);
+    scrollToPosition(sec.start, animate: true);
+    widget.onSectionLoopWrapped?.call();
+  }
+
+  void _animateCameraTo({
+    required double targetZoom,
+    required double targetScrollX,
+    required double targetPanY,
+    Duration duration = const Duration(milliseconds: 220),
+  }) {
+    final startZoom = _camera.zoom;
+    final startX = _camera.scrollX;
+    final startY = _camera.panY;
+    _scrollAnimController?.dispose();
+    _scrollAnimController = AnimationController(vsync: this, duration: duration);
+    final curve = CurvedAnimation(parent: _scrollAnimController!, curve: Curves.easeOutCubic);
+    curve.addListener(() {
+      final t = curve.value;
+      _camera.update(
+        zoom: ui.lerpDouble(startZoom, targetZoom, t)!,
+        scrollX: ui.lerpDouble(startX, targetScrollX, t)!,
+        panY: ui.lerpDouble(startY, targetPanY, t)!,
+      );
+      _updateVisibleSegmentReport();
+    });
+    _scrollAnimController!.forward();
+  }
+
+  void _onFlingTick() {
+    final z = _camera.zoom;
+    final maxX = _maxScrollX(z);
+    final nextX = _flingController.value.clamp(0.0, maxX);
+
+    if (!widget.isPickingPoint && _flingMovingForward) {
+      final loopBounds = _activeLoopScrollBounds(z);
+      if (loopBounds != null && nextX >= loopBounds.$2 - 0.5) {
+        _flingController.stop();
+        _wrapToSectionStart();
+        return;
+      }
+    }
+
+    _camera.update(zoom: z, scrollX: nextX, panY: _camera.panY);
+    _updateVisibleSegmentReport();
+    if ((_flingController.value <= 0 && nextX == 0) ||
+        (_flingController.value >= maxX && nextX == maxX)) {
+      _flingController.stop();
+      widget.onInteractionChanged(false);
+      _syncManualEventReport();
+    }
+  }
+
+  void _updateVisibleSegmentReport() {
+    if (_segLefts.isEmpty || widget.segments.isEmpty) return;
+    final probeDocX =
+        (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
+    int lo = 0;
+    int hi = _segLefts.length - 1;
+    while (lo < hi) {
+      final mid = (lo + hi + 1) >> 1;
+      if (_segLefts[mid] <= probeDocX) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (lo != _reportedSegIndex) {
+      _reportedSegIndex = lo;
+      widget.onPositionChanged(lo, widget.segments[lo].pageIndex);
+    }
+  }
+
+  void _syncManualEventReport() {
+    if (widget.timeline.isEmpty) return;
+    widget.onManualScrollToEvent(findClosestEventAtPlayhead());
+  }
+
+  void _onScaleStart(ScaleStartDetails details) {
+    _stopAnimations();
+    widget.onInteractionChanged(true);
+    _gestureStartZoom = _camera.zoom;
+    _gestureStartScrollX = _camera.scrollX;
+    _draggedForward = false;
+    _wasPinching = details.pointerCount >= 2;
+    _gestureDocAnchorX = (_camera.scrollX + details.localFocalPoint.dx) / _camera.zoom;
+    _gestureDocAnchorY = (_camera.panY + details.localFocalPoint.dy) / _camera.zoom;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount >= 2) {
+      _wasPinching = true;
+    }
+    final nextZoom = (_gestureStartZoom * details.scale).clamp(_minZoom, _maxZoom);
+    final rawScrollX = _gestureDocAnchorX * nextZoom - details.localFocalPoint.dx;
+    final maxX = _maxScrollX(nextZoom);
+
+    double nextScrollX;
+    if (!widget.isPickingPoint) {
+      final loopBounds = _activeLoopScrollBounds(nextZoom);
+      if (loopBounds != null) {
+        // Gentle overscroll cushion beyond section end signals loop-back on release.
+        final softMin = math.max(0.0, loopBounds.$1 - 48.0);
+        final softMax = math.min(maxX, loopBounds.$2 + 36.0);
+        nextScrollX = rawScrollX.clamp(softMin, math.max(softMin, softMax));
+      } else {
+        nextScrollX = rawScrollX.clamp(0.0, maxX);
+      }
+    } else {
+      nextScrollX = rawScrollX.clamp(0.0, maxX);
+    }
+
+    if (rawScrollX > _gestureStartScrollX + 4.0) {
+      _draggedForward = true;
+    }
+    final nextPanY = (_gestureDocAnchorY * nextZoom - details.localFocalPoint.dy)
+        .clamp(0.0, _maxPanY(nextZoom));
+    _camera.update(zoom: nextZoom, scrollX: nextScrollX, panY: nextPanY);
+    _updateVisibleSegmentReport();
+  }
+
+  void _onScaleEnd(ScaleEndDetails details) {
+    if (_wasPinching) {
+      _wasPinching = false;
+      widget.onInteractionChanged(false);
+      _syncManualEventReport();
+      return;
+    }
+    final vx = details.velocity.pixelsPerSecond.dx;
+    final loopBounds = widget.isPickingPoint ? null : _activeLoopScrollBounds(_camera.zoom);
+    if (loopBounds != null) {
+      final atOrPastEnd = _camera.scrollX >= loopBounds.$2 - 1.5;
+      final swipedForward = vx < -80;
+      if (atOrPastEnd && (_draggedForward || swipedForward)) {
+        _wrapToSectionStart();
+        return;
+      }
+      if (_camera.scrollX < loopBounds.$1 - 1.5 && vx >= -80) {
+        widget.onInteractionChanged(false);
+        scrollToPosition(widget.activeSection!.start, animate: true);
+        return;
+      }
+    }
+
+    if (vx.abs() > 100) {
+      _flingMovingForward = vx < 0;
+      final sim = FrictionSimulation(0.06, _camera.scrollX, -vx);
+      _flingController.animateWith(sim);
+    } else {
+      widget.onInteractionChanged(false);
+      _syncManualEventReport();
+    }
+  }
+
+  void _onDoubleTap() {
+    if (widget.isPickingPoint) return;
+    _stopAnimations();
+    final tap = _doubleTapPos ?? Offset(_layoutViewport.width / 2, _layoutViewport.height / 2);
+    final startZoom = _camera.zoom;
+    final docX = (_camera.scrollX + tap.dx) / startZoom;
+    final docY = (_camera.panY + tap.dy) / startZoom;
+
+    final targetZoom = startZoom > 1.25 ? 1.0 : 2.0;
+    final targetX = (docX * targetZoom - tap.dx).clamp(0.0, _maxScrollX(targetZoom));
+    final targetY = (docY * targetZoom - tap.dy).clamp(0.0, _maxPanY(targetZoom));
+    _animateCameraTo(targetZoom: targetZoom, targetScrollX: targetX, targetPanY: targetY);
+  }
+
+  void _handleTapUp(TapUpDetails details) {
+    if (widget.isPickingPoint && widget.onStripPointPicked != null) {
+      final docX = (_camera.scrollX + details.localPosition.dx) / _camera.zoom;
+      final pos = _stripPositionForDocX(docX);
+      widget.onStripPointPicked!(pos);
+      return;
+    }
+    widget.onCenterTap();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewport = constraints.biggest;
+        if (viewport.isEmpty) return const SizedBox.shrink();
+        _ensureLayout(viewport);
+
+        return Listener(
+          onPointerSignal: (event) {
+            if (event is PointerScrollEvent) {
+              _stopAnimations();
+              final z = _camera.zoom;
+              final delta = event.scrollDelta.dx.abs() > event.scrollDelta.dy.abs()
+                  ? event.scrollDelta.dx
+                  : event.scrollDelta.dy;
+              final loopBounds = widget.isPickingPoint ? null : _activeLoopScrollBounds(z);
+              if (loopBounds != null && delta > 0 && _camera.scrollX + delta >= loopBounds.$2 - 0.5) {
+                _wrapToSectionStart();
+                return;
+              }
+              final nextX = (_camera.scrollX + delta).clamp(0.0, _maxScrollX(z));
+              _camera.update(zoom: z, scrollX: nextX, panY: _camera.panY);
+              _updateVisibleSegmentReport();
+              _syncManualEventReport();
+            }
+          },
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapUp: _handleTapUp,
+            onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
+            onDoubleTap: _onDoubleTap,
+            onScaleStart: _onScaleStart,
+            onScaleUpdate: _onScaleUpdate,
+            onScaleEnd: _onScaleEnd,
+            child: ClipRect(
+              child: CustomPaint(
+                size: viewport,
+                isComplex: true,
+                willChange: true,
+                painter: _HorizontalStaveStripPainter(
+                  camera: _camera,
+                  imageVersion: widget.imageVersion,
+                  segments: widget.segments,
+                  timeline: widget.timeline,
+                  activeEventIndex: widget.activeEventIndex,
+                  showPlayedNoteBoxes: widget.showPlayedNoteBoxes,
+                  matchedEventIndices: widget.matchedEventIndices,
+                  skippedEventIndices: widget.skippedEventIndices,
+                  activeSection: widget.activeSection,
+                  pickingStartAnchor: widget.pickingStartAnchor,
+                  segLefts: _segLefts,
+                  segWidths: _segWidths,
+                  segTops: _segTops,
+                  segHeights: _segHeights,
+                  imageForPage: widget.imageForPage,
+                  requestPage: widget.requestPage,
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _HorizontalStaveStripPainter extends CustomPainter {
+  final _StripCamera camera;
+  final ValueListenable<int> imageVersion;
+  final List<StaveStripSegment> segments;
+  final List<ScoreBeatEvent> timeline;
+  final int? activeEventIndex;
+  final bool showPlayedNoteBoxes;
+  final Set<int> matchedEventIndices;
+  final Set<int> skippedEventIndices;
+  final PracticeSection? activeSection;
+  final StripPosition? pickingStartAnchor;
+  final List<double> segLefts;
+  final List<double> segWidths;
+  final List<double> segTops;
+  final List<double> segHeights;
+  final ui.Image? Function(int pageIndex) imageForPage;
+  final void Function(int pageIndex) requestPage;
+
+  static final Paint _imgPaint = Paint()..filterQuality = FilterQuality.low;
+  static final Paint _placeholderPaint = Paint()..color = const Color(0xFF1F2329);
+  static final Paint _seamPaint = Paint()
+    ..color = const Color(0xFF2D333E)
+    ..strokeWidth = 2.0;
+  static final Paint _pageSeamPaint = Paint()
+    ..color = const Color(0xFF019788)
+    ..strokeWidth = 2.5;
+  static final Paint _playedStrokePaint = Paint()
+    ..color = const Color(0xE600E676)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.8;
+  static final Paint _currentStrokePaint = Paint()
+    ..color = const Color(0xCC00E5FF)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 2.0;
+  static final Paint _skippedStrokePaint = Paint()
+    ..color = const Color(0xD9FFB74D)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.8;
+
+  // Subtle, unobtrusive current-position indicator (thin hairline + tiny edge ticks).
+  static final Paint _playheadHairlinePaint = Paint()
+    ..color = const Color(0x4A00E5FF)
+    ..strokeWidth = 1.25;
+  static final Paint _playheadTickPaint = Paint()..color = const Color(0xA600E5FF);
+
+  // Practice section dim mask & start/end brackets.
+  static final Paint _sectionDimPaint = Paint()..color = const Color(0x52000000);
+  static final Paint _sectionStartPaint = Paint()
+    ..color = const Color(0xCC00E676)
+    ..strokeWidth = 2.0
+    ..style = PaintingStyle.stroke;
+  static final Paint _sectionEndPaint = Paint()
+    ..color = const Color(0xCCFFB74D)
+    ..strokeWidth = 2.0
+    ..style = PaintingStyle.stroke;
+
+  _HorizontalStaveStripPainter({
+    required this.camera,
+    required this.imageVersion,
+    required this.segments,
+    required this.timeline,
+    required this.activeEventIndex,
+    required this.showPlayedNoteBoxes,
+    required this.matchedEventIndices,
+    required this.skippedEventIndices,
+    required this.activeSection,
+    required this.pickingStartAnchor,
+    required this.segLefts,
+    required this.segWidths,
+    required this.segTops,
+    required this.segHeights,
+    required this.imageForPage,
+    required this.requestPage,
+  }) : super(repaint: Listenable.merge([camera, imageVersion]));
+
+  double? _screenXForPosition(StripPosition pos, double zoom, double scrollX) {
+    if (segLefts.isEmpty) return null;
+    final s = pos.segmentIndex.clamp(0, segLefts.length - 1);
+    final docX = segLefts[s] + pos.fracX.clamp(0.0, 1.0) * segWidths[s];
+    return docX * zoom - scrollX;
+  }
+
+  void _drawBracket(Canvas canvas, double x, double top, double bottom, Paint paint, bool isStart) {
+    final lip = isStart ? 10.0 : -10.0;
+    final path = Path()
+      ..moveTo(x + lip, top)
+      ..lineTo(x, top)
+      ..lineTo(x, bottom)
+      ..lineTo(x + lip, bottom);
+    canvas.drawPath(path, paint);
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = segments.length;
+    if (n == 0 || size.isEmpty) return;
+
+    final zoom = camera.zoom;
+    final scrollX = camera.scrollX;
+    final panY = camera.panY;
+
+    final minDocX = scrollX / zoom;
+    int lo = 0;
+    int hi = n - 1;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (segLefts[mid] + segWidths[mid] < minDocX) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+
+    for (var i = lo; i < n; i++) {
+      final left = segLefts[i] * zoom - scrollX;
+      if (left > size.width) break;
+      final width = segWidths[i] * zoom;
+      if (left + width < 0) continue;
+
+      final top = segTops[i] * zoom - panY;
+      final height = segHeights[i] * zoom;
+      final dst = Rect.fromLTWH(left, top, width, height);
+
+      final seg = segments[i];
+      final img = imageForPage(seg.pageIndex);
+      if (img == null) {
+        canvas.drawRect(dst, _placeholderPaint);
+        requestPage(seg.pageIndex);
+      } else {
+        final norm = seg.normalizedSourceRect;
+        final iw = img.width.toDouble();
+        final ih = img.height.toDouble();
+        final src = Rect.fromLTRB(
+          norm.left * iw,
+          norm.top * ih,
+          norm.right * iw,
+          norm.bottom * ih,
+        );
+        canvas.drawImageRect(img, src, dst, _imgPaint);
+      }
+
+      // Draw subtle seam divider between appended staves (highlighted on page breaks).
+      if (i > 0) {
+        final isNewPage = seg.pageIndex != segments[i - 1].pageIndex;
+        final seamX = left - 2.0 * zoom;
+        canvas.drawLine(
+          Offset(seamX, top),
+          Offset(seamX, top + height),
+          isNewPage ? _pageSeamPaint : _seamPaint,
+        );
+      }
+    }
+
+    // Draw active practice section dim veil & crisp start/end loop brackets.
+    final sec = activeSection;
+    if (sec != null) {
+      final startX = _screenXForPosition(sec.start, zoom, scrollX);
+      final endX = _screenXForPosition(sec.end, zoom, scrollX);
+      if (startX != null && endX != null) {
+        if (startX > 0) {
+          canvas.drawRect(
+            Rect.fromLTRB(0, 0, math.min(startX, size.width), size.height),
+            _sectionDimPaint,
+          );
+        }
+        if (endX < size.width) {
+          canvas.drawRect(
+            Rect.fromLTRB(math.max(0.0, endX), 0, size.width, size.height),
+            _sectionDimPaint,
+          );
+        }
+        final sSeg = sec.start.segmentIndex.clamp(0, n - 1);
+        final eSeg = sec.end.segmentIndex.clamp(0, n - 1);
+        if (startX >= -14 && startX <= size.width + 14) {
+          final top = (segTops[sSeg] * zoom - panY).clamp(0.0, size.height);
+          final bot = ((segTops[sSeg] + segHeights[sSeg]) * zoom - panY).clamp(0.0, size.height);
+          _drawBracket(canvas, startX, top + 2, bot - 2, _sectionStartPaint, true);
+        }
+        if (endX >= -14 && endX <= size.width + 14) {
+          final top = (segTops[eSeg] * zoom - panY).clamp(0.0, size.height);
+          final bot = ((segTops[eSeg] + segHeights[eSeg]) * zoom - panY).clamp(0.0, size.height);
+          _drawBracket(canvas, endX, top + 2, bot - 2, _sectionEndPaint, false);
+        }
+      }
+    }
+
+    // Draw draft start pin when user is selecting a custom section end point.
+    final pickStart = pickingStartAnchor;
+    if (pickStart != null) {
+      final startX = _screenXForPosition(pickStart, zoom, scrollX);
+      if (startX != null && startX >= -14 && startX <= size.width + 14) {
+        final sSeg = pickStart.segmentIndex.clamp(0, n - 1);
+        final top = (segTops[sSeg] * zoom - panY).clamp(0.0, size.height);
+        final bot = ((segTops[sSeg] + segHeights[sSeg]) * zoom - panY).clamp(0.0, size.height);
+        _drawBracket(canvas, startX, top + 2, bot - 2, _sectionStartPaint, true);
+      }
+    }
+
+    // Draw boxes around already-played (green), current (cyan), and skipped (amber) notes.
+    if (showPlayedNoteBoxes &&
+        (matchedEventIndices.isNotEmpty || skippedEventIndices.isNotEmpty)) {
+      for (final ev in timeline) {
+        final isMatched = matchedEventIndices.contains(ev.index);
+        final isSkipped = !isMatched && skippedEventIndices.contains(ev.index);
+        if (!isMatched && !isSkipped) continue;
+
+        final sIdx = ev.segmentIndex;
+        if (sIdx < 0 || sIdx >= n) continue;
+        final left = segLefts[sIdx] * zoom - scrollX;
+        final width = segWidths[sIdx] * zoom;
+        if (left > size.width || left + width < 0) continue;
+
+        final top = segTops[sIdx] * zoom - panY;
+        final height = segHeights[sIdx] * zoom;
+        final seg = segments[sIdx];
+        final sx = width / seg.cropWidth;
+        final sy = height / seg.cropHeight;
+        final isCurrent = activeEventIndex != null && ev.index == activeEventIndex;
+
+        final strokePaint = isCurrent
+            ? _currentStrokePaint
+            : isMatched
+                ? _playedStrokePaint
+                : _skippedStrokePaint;
+
+        canvas.save();
+        canvas.clipRect(Rect.fromLTWH(left, top, width, height));
+        for (final note in ev.notes) {
+          final r = note.rect;
+          final box = Rect.fromLTRB(
+            left + (r.left - seg.leftX) * sx,
+            top + (r.top - seg.cropTopY) * sy,
+            left + (r.right - seg.leftX) * sx,
+            top + (r.bottom - seg.cropTopY) * sy,
+          ).inflate(2.5);
+          final rrect = RRect.fromRectAndRadius(box, const Radius.circular(3));
+          canvas.drawRRect(rrect, strokePaint);
+        }
+        canvas.restore();
+      }
+    }
+
+    // Draw minimal, unobtrusive current-position hairline + tiny top/bottom edge ticks.
+    final evIdx = activeEventIndex;
+    if (evIdx != null && evIdx >= 0 && evIdx < timeline.length) {
+      final ev = timeline[evIdx];
+      final sIdx = ev.segmentIndex;
+      if (sIdx >= 0 && sIdx < n) {
+        final evScreenX =
+            (segLefts[sIdx] + ev.segmentFracX * segWidths[sIdx]) * zoom - scrollX;
+        if (evScreenX >= -12 && evScreenX <= size.width + 12) {
+          final top = segTops[sIdx] * zoom - panY;
+          final bottom = top + segHeights[sIdx] * zoom;
+          canvas.drawLine(
+            Offset(evScreenX, top),
+            Offset(evScreenX, bottom),
+            _playheadHairlinePaint,
+          );
+          final topTick = Path()
+            ..moveTo(evScreenX - 4, top)
+            ..lineTo(evScreenX + 4, top)
+            ..lineTo(evScreenX, top + 6)
+            ..close();
+          final botTick = Path()
+            ..moveTo(evScreenX - 4, bottom)
+            ..lineTo(evScreenX + 4, bottom)
+            ..lineTo(evScreenX, bottom - 6)
+            ..close();
+          canvas.drawPath(topTick, _playheadTickPaint);
+          canvas.drawPath(botTick, _playheadTickPaint);
+        }
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _HorizontalStaveStripPainter oldDelegate) {
+    return !identical(oldDelegate.segments, segments) ||
+        oldDelegate.activeEventIndex != activeEventIndex ||
+        oldDelegate.showPlayedNoteBoxes != showPlayedNoteBoxes ||
+        oldDelegate.matchedEventIndices.length != matchedEventIndices.length ||
+        oldDelegate.skippedEventIndices.length != skippedEventIndices.length ||
+        oldDelegate.activeSection != activeSection ||
+        oldDelegate.pickingStartAnchor != pickingStartAnchor ||
+        !identical(oldDelegate.segLefts, segLefts);
+  }
+}

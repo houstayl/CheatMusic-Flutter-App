@@ -7,8 +7,11 @@ import '../services/audio_sync_service.dart';
 /// smooth 30 FPS scrolling-score `.mp4` video saved to `Movies/CheatMusic/`.
 class VideoExportSheet extends StatefulWidget {
   final String scoreName;
+  final String title;
   final AudioSyncService audioService;
   final PracticeSection? activeSection;
+  final bool initialShowPlayhead;
+  final bool initialShowBoxes;
   final Future<VideoExportResult> Function({
     required int width,
     required int height,
@@ -21,8 +24,11 @@ class VideoExportSheet extends StatefulWidget {
   const VideoExportSheet({
     super.key,
     required this.scoreName,
+    this.title = 'Convert to Scrolling Score Video',
     required this.audioService,
     required this.activeSection,
+    this.initialShowPlayhead = true,
+    this.initialShowBoxes = false,
     required this.onStartExport,
   });
 
@@ -45,6 +51,8 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
   @override
   void initState() {
     super.initState();
+    _showPlayhead = widget.initialShowPlayhead;
+    _showBoxes = widget.initialShowBoxes;
     _sectionOnly = widget.activeSection != null;
   }
 
@@ -130,10 +138,17 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        'Convert to Scrolling Score Video',
+                        widget.title,
                         style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
                       ),
                     ),
+                    if (!_exporting)
+                      IconButton(
+                        tooltip: 'Close',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.close_rounded),
+                        onPressed: () => Navigator.of(context).pop(),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 6),

@@ -7,10 +7,88 @@ import 'package:flutter/services.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../rendering/stave_strip_framing.dart';
+import 'mic_follow_diagnostics.dart';
 
 enum MusicFollowState { idle, listening, error }
 
-/// One discrete played note or chord detected from live microphone audio.
+enum MusicInputSource { microphone, midi }
+
+/// Assembles raw MIDI Note On / Note Off messages from a USB or Bluetooth keyboard into
+/// discrete [DetectedPlayedEvent] chord/note events with zero audio-FFT latency.
+class MidiEventAssembler {
+  final Set<int> _heldNotes = <int>{};
+  final Set<int> _pendingNewNotes = <int>{};
+  DateTime? _pendingStart;
+
+  /// Chord grouping window: notes struck within this window are batched into one chord event.
+  static const int chordWindowMs = 35;
+
+  Set<int> get heldNotes => Set<int>.unmodifiable(_heldNotes);
+
+  String get activeLabel {
+    if (_heldNotes.isEmpty) return '';
+    final sorted = _heldNotes.toList()..sort();
+    return sorted.take(3).map(DetectedPlayedEvent.midiToName).join(' ');
+  }
+
+  void reset() {
+    _heldNotes.clear();
+    _pendingNewNotes.clear();
+    _pendingStart = null;
+  }
+
+  /// Record a MIDI Note On (`isNoteOn == true`, `velocity > 0`) or Note Off.
+  ///
+  /// Returns an immediate [DetectedPlayedEvent] when the previous pending chord window has
+  /// elapsed before this new attack; callers using live streams should also schedule a
+  /// [chordWindowMs] flush timer calling [flushPending] so standalone notes fire promptly.
+  DetectedPlayedEvent? handleNote({
+    required bool isNoteOn,
+    required int midiNote,
+    int velocity = 100,
+    DateTime? nowOverride,
+  }) {
+    final now = nowOverride ?? DateTime.now();
+    if (midiNote < 0 || midiNote > 127) return null;
+
+    if (!isNoteOn || velocity <= 0) {
+      _heldNotes.remove(midiNote);
+      return null;
+    }
+
+    DetectedPlayedEvent? emitted;
+    if (_pendingNewNotes.isNotEmpty && _pendingStart != null) {
+      final elapsed = now.difference(_pendingStart!).inMilliseconds;
+      if (elapsed > chordWindowMs) {
+        emitted = flushPending();
+      }
+    }
+
+    _heldNotes.add(midiNote);
+    _pendingNewNotes.add(midiNote);
+    _pendingStart ??= now;
+    return emitted;
+  }
+
+  /// Flush any pending struck MIDI notes as one discrete [DetectedPlayedEvent].
+  DetectedPlayedEvent? flushPending() {
+    if (_pendingNewNotes.isEmpty) return null;
+    final struck = Set<int>.from(_pendingNewNotes);
+    final held = Set<int>.from(_heldNotes)..addAll(struck);
+    final pcs = struck.map((m) => ((m % 12) + 12) % 12).toSet();
+    final sorted = struck.toList()..sort();
+    _pendingNewNotes.clear();
+    _pendingStart = null;
+    return DetectedPlayedEvent(
+      midiNotes: held,
+      newMidiNotes: struck,
+      pitchClasses: pcs,
+      label: sorted.take(3).map(DetectedPlayedEvent.midiToName).join(' '),
+    );
+  }
+}
+
+/// One discrete played note or chord detected from live microphone or MIDI input.
 class DetectedPlayedEvent {
   /// Notes that were **newly struck** on this beat (never stale sustained notes from earlier beats!).
   final Set<int> newMidiNotes;
@@ -76,24 +154,20 @@ class MidiNoteDetector {
   final Float64List _real = Float64List(fftSize);
   final Float64List _imag = Float64List(fftSize);
   final Float64List _mag = Float64List(fftSize ~/ 2);
-  final Float64List _prevMag = Float64List(fftSize ~/ 2);
-  bool _hasPrevMag = false;
   final Int32List _bitRev = Int32List(fftSize);
 
-  // Per-note stability, hold, and release hysteresis tracking.
+  // Per-note stability, hold, spectral onset, and release hysteresis tracking.
   final Map<int, int> _candidateFrames = {};
   final Set<int> _activeNotes = {};
   final Map<int, int> _missingFrames = {};
   final Map<int, int> _lastActivatedFrame = {};
+  final Float64List _prevMidiEnergy = Float64List(128);
   int _frameIndex = 0;
-
-  double _prevRms = 0.0;
-  double _avgFlux = 0.0;
-  int _framesSinceLastEmit = 100;
-  int _framesSinceReAttack = 100;
 
   /// Latest human-readable label of currently heard note(s), e.g. `C4` or `C3 E4`.
   String currentActiveLabel = '';
+  double lastFrameRms = 0.0;
+  double lastFrameMaxMag = 0.0;
 
   MidiNoteDetector() {
     for (var i = 0; i < fftSize; i++) {
@@ -113,20 +187,17 @@ class MidiNoteDetector {
 
   void reset() {
     _ring.fillRange(0, fftSize, 0.0);
-    _prevMag.fillRange(0, _prevMag.length, 0.0);
+    _prevMidiEnergy.fillRange(0, _prevMidiEnergy.length, 0.0);
     _ringWrite = 0;
     _samplesBuffered = 0;
-    _hasPrevMag = false;
     _candidateFrames.clear();
     _activeNotes.clear();
     _missingFrames.clear();
     _lastActivatedFrame.clear();
     _frameIndex = 0;
-    _prevRms = 0.0;
-    _avgFlux = 0.0;
-    _framesSinceLastEmit = 100;
-    _framesSinceReAttack = 100;
     currentActiveLabel = '';
+    lastFrameRms = 0.0;
+    lastFrameMaxMag = 0.0;
   }
 
   static double midiToHz(int midi) => 440.0 * math.pow(2.0, (midi - 69) / 12.0);
@@ -142,8 +213,6 @@ class MidiNoteDetector {
     if (_samplesBuffered < fftSize ~/ 2) return null;
 
     _frameIndex++;
-    _framesSinceLastEmit++;
-    _framesSinceReAttack++;
 
     double sumSq = 0.0;
     for (var i = 0; i < fftSize; i++) {
@@ -153,14 +222,18 @@ class MidiNoteDetector {
       _imag[i] = 0.0;
     }
     final rms = math.sqrt(sumSq / fftSize);
+    lastFrameRms = rms;
 
     // Silence gate: release held notes cleanly after quiet frames.
-    if (rms < 0.009) {
-      _prevRms = rms;
+    if (rms < 0.008) {
+      lastFrameMaxMag = 0.0;
       _candidateFrames.clear();
+      for (var m = minMidi; m <= maxMidi; m++) {
+        _prevMidiEnergy[m] *= 0.5;
+      }
       for (final m in _activeNotes.toList()) {
         final miss = (_missingFrames[m] ?? 0) + 1;
-        if (miss >= 3) {
+        if (miss >= 2) {
           _activeNotes.remove(m);
           _missingFrames.remove(m);
         } else {
@@ -176,49 +249,78 @@ class MidiNoteDetector {
     _fftInPlace(_real, _imag);
 
     final half = fftSize ~/ 2;
-    double flux = 0.0;
     double maxMag = 0.0;
     for (var k = 1; k < half; k++) {
       final m = math.sqrt(_real[k] * _real[k] + _imag[k] * _imag[k]);
       _mag[k] = m;
       if (m > maxMag) maxMag = m;
-      if (_hasPrevMag) {
-        final d = m - _prevMag[k];
-        if (d > 0) flux += d;
-      }
-      _prevMag[k] = m;
     }
-    _hasPrevMag = true;
-
-    final isRmsAttack = rms > _prevRms * 1.50 && rms > 0.020;
-    final isFluxAttack = _avgFlux > 0 && flux > _avgFlux * 2.1;
-    final isStrongAttack = isRmsAttack || isFluxAttack;
-
-    _prevRms = _prevRms * 0.65 + rms * 0.35;
-    _avgFlux = _avgFlux == 0 ? flux : (_avgFlux * 0.85 + flux * 0.15);
+    lastFrameMaxMag = maxMag;
 
     if (maxMag < 1e-4) return null;
+
+    // Scale-invariant spectral tonality (crest factor): real piano notes concentrate energy in
+    // harmonic peaks (median maxMag/rms ~830, p1 ~198), whereas hammer thumps, pedal clicks,
+    // speech, and room noise smear energy across all bins (maxMag/rms ~30..170).
+    final tonality = maxMag / math.max(1e-6, rms);
+    if (tonality < 180.0) {
+      _candidateFrames.clear();
+      return null;
+    }
+
+    final binHz = sampleRate / fftSize;
+    double rawMidiEnergy(int midi) {
+      final f0 = midiToHz(midi);
+      final c = f0 / binHz;
+      final hs = math.max(1, (c * 0.025).ceil());
+      final lo = (c.round() - hs).clamp(1, half - 1);
+      final hi = (c.round() + hs).clamp(1, half - 1);
+      double best = 0.0;
+      for (var k = lo; k <= hi; k++) {
+        if (_mag[k] > best) best = _mag[k];
+      }
+      return best;
+    }
 
     // Extract up to 4 fundamental MIDI pitches via iterative harmonic cancellation.
     final frameDetected = _extractFundamentalMidis(_mag, maxMag);
 
-    // Confirm notes over 2 consecutive frames; enforce a per-note re-activation
-    // cooldown (7 frames ~320 ms) unless a strong attack occurred so two-hand
-    // acoustic beating NEVER flickers a sustained note into fake repeated events!
+    // Per-note onset and re-attack tracking:
+    // - Confirm new notes in 1 frame on a clean tonal sharp attack (catches fast 16th notes),
+    //   or 2 consecutive frames on a gentler onset to reject hammer-strike transients.
+    // - Detect repeated strikes on an already-active note strictly via its own spectral surge,
+    //   never dumping unrelated decaying notes from _activeNotes.
     final newlyActivated = <int>{};
     for (final m in frameDetected) {
       _missingFrames.remove(m);
-      final streak = (_candidateFrames[m] ?? 0) + 1;
-      _candidateFrames[m] = streak;
-      if (streak >= 2 && !_activeNotes.contains(m)) {
-        _activeNotes.add(m);
-        final lastAct = _lastActivatedFrame[m];
-        final cooledDown = lastAct == null || (_frameIndex - lastAct) >= 7;
-        if (cooledDown || isStrongAttack) {
+      final eNow = rawMidiEnergy(m);
+      final ePrev = _prevMidiEnergy[m];
+      final isSharpNoteAttack =
+          tonality >= 360.0 && eNow > ePrev * 1.9 && eNow > maxMag * 0.22;
+
+      if (!_activeNotes.contains(m)) {
+        final streak = (_candidateFrames[m] ?? 0) + 1;
+        _candidateFrames[m] = streak;
+        if (streak >= 2 || isSharpNoteAttack) {
+          _activeNotes.add(m);
+          final lastAct = _lastActivatedFrame[m];
+          if (lastAct == null || (_frameIndex - lastAct) >= 4 || isSharpNoteAttack) {
+            newlyActivated.add(m);
+            _lastActivatedFrame[m] = _frameIndex;
+          }
+        }
+      } else {
+        final lastAct = _lastActivatedFrame[m] ?? -100;
+        if (isSharpNoteAttack && (_frameIndex - lastAct) >= 4) {
           newlyActivated.add(m);
           _lastActivatedFrame[m] = _frameIndex;
         }
       }
+    }
+
+    for (var m = minMidi; m <= maxMidi; m++) {
+      final eNow = rawMidiEnergy(m);
+      _prevMidiEnergy[m] = _prevMidiEnergy[m] * 0.55 + eNow * 0.45;
     }
 
     // Decay candidates not seen in this frame.
@@ -228,12 +330,12 @@ class MidiNoteDetector {
       }
     }
 
-    // Release active notes only after 7 consecutive missing frames (~320 ms)
-    // so brief amplitude dips during two-hand polyphony do NOT drop and re-trigger notes.
+    // Release active notes after 4 consecutive missing frames (~185 ms) so fast
+    // polyphonic runs clear promptly without acoustic-beating re-triggers.
     for (final m in _activeNotes.toList()) {
       if (!frameDetected.contains(m)) {
         final miss = (_missingFrames[m] ?? 0) + 1;
-        if (miss >= 7) {
+        if (miss >= 4) {
           _activeNotes.remove(m);
           _missingFrames.remove(m);
         } else {
@@ -250,24 +352,14 @@ class MidiNoteDetector {
     final sortedActive = _activeNotes.toList()..sort();
     currentActiveLabel = sortedActive.take(3).map(DetectedPlayedEvent.midiToName).join(' ');
 
-    // Emit a discrete played event ONLY when:
-    // (a) genuinely new MIDI note(s) appeared, OR
-    // (b) a strong re-attack occurred on held note(s) after >= 6 frames (~280 ms).
-    final bool isReAttackEmit =
-        newlyActivated.isEmpty && isStrongAttack && _framesSinceReAttack >= 6 && _framesSinceLastEmit >= 6;
-    if (newlyActivated.isEmpty && !isReAttackEmit) return null;
+    if (newlyActivated.isEmpty) return null;
 
-    _framesSinceLastEmit = 0;
-    if (isStrongAttack) _framesSinceReAttack = 0;
-
-    final newNotesForEvent =
-        newlyActivated.isNotEmpty ? newlyActivated : Set<int>.from(_activeNotes);
     final allMidis = Set<int>.from(_activeNotes);
-    final pcs = newNotesForEvent.map((m) => ((m % 12) + 12) % 12).toSet();
-    final sortedLabel = newNotesForEvent.toList()..sort();
+    final pcs = newlyActivated.map((m) => ((m % 12) + 12) % 12).toSet();
+    final sortedLabel = newlyActivated.toList()..sort();
     return DetectedPlayedEvent(
       midiNotes: allMidis,
-      newMidiNotes: newNotesForEvent,
+      newMidiNotes: newlyActivated,
       pitchClasses: pcs,
       label: sortedLabel.take(3).map(DetectedPlayedEvent.midiToName).join(' '),
     );
@@ -309,7 +401,8 @@ class MidiNoteDetector {
         final fh = f0 * h;
         if (fh >= sampleRate / 2.0) break;
         final centerBin = fh / binHz;
-        final halfSpan = math.max(2, (centerBin * 0.034).ceil());
+        final baseSpan = (h == 1 && centerBin < 35.0) ? 3 : 2;
+        final halfSpan = math.max(baseSpan, (centerBin * 0.034).ceil());
         final lo = (centerBin.round() - halfSpan).clamp(1, half - 1);
         final hi = (centerBin.round() + halfSpan).clamp(1, half - 1);
         final attenuation = h == 1 ? 0.0 : 0.10;
@@ -319,7 +412,7 @@ class MidiNoteDetector {
       }
     }
 
-    final minPrimaryScore = globalMaxMag * 0.40;
+    final minPrimaryScore = globalMaxMag * 0.36;
 
     for (var poly = 0; poly < 4; poly++) {
       int bestMidi = -1;
@@ -330,9 +423,12 @@ class MidiNoteDetector {
         final f0 = midiToHz(midi);
         final p1 = peakNearFreq(f0);
 
-        final minF0 = poly == 0
-            ? (midi < 48 ? globalMaxMag * 0.14 : globalMaxMag * 0.25)
-            : (midi < 48 ? globalMaxMag * 0.18 : globalMaxMag * 0.30);
+        final adjacentToFound = found.any((f) => (f - midi).abs() <= 1);
+        final minF0 = adjacentToFound
+            ? globalMaxMag * 0.38
+            : (poly == 0
+                ? (midi < 48 ? globalMaxMag * 0.14 : globalMaxMag * 0.22)
+                : (midi < 48 ? globalMaxMag * 0.20 : globalMaxMag * 0.26));
         if (p1 < minF0) continue;
 
         final p2 = f0 * 2 < sampleRate / 2 ? peakNearFreq(f0 * 2) : 0.0;
@@ -347,7 +443,7 @@ class MidiNoteDetector {
       }
 
       if (bestMidi < 0 ||
-          bestScore < (poly == 0 ? minPrimaryScore : globalMaxMag * 0.52)) {
+          bestScore < (poly == 0 ? minPrimaryScore : globalMaxMag * 0.46)) {
         break;
       }
 
@@ -407,21 +503,27 @@ class MidiNoteDetector {
   }
 }
 
-/// Rhythm-free sequence-history score follower designed for both single-hand and two-hand piano.
+/// Causal rhythm-free Online Forward-Viterbi score follower designed for both live
+/// microphone listening and uploaded-audio syncing across single-hand & two-hand piano.
 ///
-/// Key anti-skip safeguards for two-hand playing:
-/// 1. Matches using **newly struck notes** (`newMidiNotes`)—never stale sustained bass/pedal notes.
-/// 2. Merges slightly rolled two-hand chords within `180 ms` into a single played event.
-/// 3. Uses balanced precision/recall similarity so a 1-of-4 accidental overlap cannot advance.
-/// 4. Tracks `matchedEventIndices` and `skippedEventIndices` so the UI can draw evaluation boxes
-///    around every note already played!
+/// Key improvements:
+/// 1. Maintains a causal Forward-Viterbi belief distribution across the score (zero future
+///    lookahead) so masked 16th notes, ornaments, trills, or asynchronous two-hand voices
+///    never derail tracking or cause false teleports to repeated motifs.
+/// 2. Smart rolled-chord merge only merges `< 120 ms` notes that genuinely belong to the
+///    current multi-note chord (never swallowing consecutive fast melody notes).
+/// 3. Smoothly recovers when a musician intentionally jumps ahead or back (respecting
+///    `limitRecoveryToVisible` / `visibleBounds` and active `PracticeSection` loop bounds).
 class SequenceScoreFollower {
   static const int maxHistory = 10;
+  static const double _negInf = -1e9;
 
   final List<ScoreBeatEvent> timeline;
   final List<DetectedPlayedEvent> _playedHistory = [];
   final Set<int> _matchedEventIndices = {};
   final Set<int> _skippedEventIndices = {};
+  late Float64List _belief;
+  late Int32List _matchStreak;
   int _sessionStartIndex = 0;
   int _currentIndex = 0;
   int? _loopStartIndex;
@@ -430,6 +532,10 @@ class SequenceScoreFollower {
   int _stalledEventCount = 0;
   bool _didWrapOnLastStep = false;
   bool _didRelocalizeOnLastStep = false;
+  int _lastBestCandidateIndex = 0;
+  double _lastBestCandidateSim = 0.0;
+  double _lastCurrentIndexSim = 0.0;
+  double _lastNextIndexSim = 0.0;
   DateTime? _lastEmitTime;
 
   SequenceScoreFollower(
@@ -438,6 +544,8 @@ class SequenceScoreFollower {
     int? loopStartIndex,
     int? loopEndIndex,
   }) {
+    _belief = Float64List(timeline.length)..fillRange(0, timeline.length, _negInf);
+    _matchStreak = Int32List(timeline.length);
     if (timeline.isNotEmpty) {
       if (loopStartIndex != null && loopEndIndex != null) {
         final s = loopStartIndex.clamp(0, timeline.length - 1);
@@ -449,6 +557,7 @@ class SequenceScoreFollower {
       final maxBound = _loopEndIndex ?? (timeline.length - 1);
       _currentIndex = initialIndex.clamp(minBound, maxBound);
       _sessionStartIndex = _currentIndex;
+      _resetBeliefAround(_currentIndex);
     }
   }
 
@@ -461,6 +570,10 @@ class SequenceScoreFollower {
   int get stalledEventCount => _stalledEventCount;
   bool get didWrapOnLastStep => _didWrapOnLastStep;
   bool get didRelocalizeOnLastStep => _didRelocalizeOnLastStep;
+  int get lastBestCandidateIndex => _lastBestCandidateIndex;
+  double get lastBestCandidateSim => _lastBestCandidateSim;
+  double get lastCurrentIndexSim => _lastCurrentIndexSim;
+  double get lastNextIndexSim => _lastNextIndexSim;
   bool get isAtCompletedLoopEnd =>
       hasLoopBounds &&
       _currentIndex >= _loopEndIndex! &&
@@ -471,12 +584,28 @@ class SequenceScoreFollower {
   Set<int> get matchedEventIndices => Set.unmodifiable(_matchedEventIndices);
   Set<int> get skippedEventIndices => Set.unmodifiable(_skippedEventIndices);
 
+  void _resetBeliefAround(int anchor) {
+    final n = timeline.length;
+    if (n == 0) return;
+    final boundMin = _loopStartIndex ?? 0;
+    final boundMax = _loopEndIndex ?? (n - 1);
+    for (var j = 0; j < n; j++) {
+      _matchStreak[j] = 0;
+      if (j < boundMin || j > boundMax) {
+        _belief[j] = _negInf;
+      } else {
+        _belief[j] = -2.5 * (j - anchor).abs();
+      }
+    }
+  }
+
   void setLoopBounds(int? startIndex, int? endIndex) {
     if (timeline.isEmpty || startIndex == null || endIndex == null) {
       _loopStartIndex = null;
       _loopEndIndex = null;
       _loopCount = 0;
       _didWrapOnLastStep = false;
+      _resetBeliefAround(_currentIndex);
       return;
     }
     final s = startIndex.clamp(0, timeline.length - 1);
@@ -487,6 +616,8 @@ class SequenceScoreFollower {
     _didWrapOnLastStep = false;
     if (_currentIndex < _loopStartIndex! || _currentIndex > _loopEndIndex!) {
       syncToIndex(_loopStartIndex!);
+    } else {
+      _resetBeliefAround(_currentIndex);
     }
   }
 
@@ -503,6 +634,7 @@ class SequenceScoreFollower {
     _stalledEventCount = 0;
     _didWrapOnLastStep = true;
     _didRelocalizeOnLastStep = false;
+    _resetBeliefAround(_currentIndex);
     return timeline[_currentIndex];
   }
 
@@ -519,47 +651,53 @@ class SequenceScoreFollower {
     _stalledEventCount = 0;
     _didWrapOnLastStep = false;
     _didRelocalizeOnLastStep = false;
+    _resetBeliefAround(_currentIndex);
   }
 
   /// Balanced rhythm-free similarity between newly struck note(s) in [played] and [score]
-  /// in `[-1.5 .. +2.0]`, prioritizing exact MIDI pitch (including octave!).
+  /// in `[-1.1 .. +2.2]`, prioritizing exact MIDI pitch while tolerating partial two-hand
+  /// chords and ±1 octave harmonic confusion on real instruments.
   static double eventSimilarity(DetectedPlayedEvent played, ScoreBeatEvent score) {
     final playedNew = played.newMidiNotes.isNotEmpty ? played.newMidiNotes : played.midiNotes;
 
     if (score.midiNotes.isNotEmpty && playedNew.isNotEmpty) {
-      int newExactMatches = 0;
+      double newExactEquiv = 0.0;
       int newOctaveOffMatches = 0;
       for (final pMidi in playedNew) {
         if (score.midiNotes.contains(pMidi)) {
-          newExactMatches++;
+          newExactEquiv += 1.0;
+        } else if (pMidi - 12 < MidiNoteDetector.minMidi &&
+            score.midiNotes.contains(pMidi - 12)) {
+          // Deep bass notes below C2 (minMidi = 36) radiate primarily at their 2nd harmonic
+          // on acoustic pianos and phone microphones; treat +12 as a primary bass match.
+          newExactEquiv += 0.85;
+        } else if (pMidi - 24 < 28 && score.midiNotes.contains(pMidi - 24)) {
+          // Sub-40 Hz contra-octave bass (A0..D#1): 4th harmonic (+24) fallback.
+          newExactEquiv += 0.70;
         } else if (score.midiNotes.contains(pMidi + 12) ||
             score.midiNotes.contains(pMidi - 12)) {
           newOctaveOffMatches++;
         }
       }
 
-      // A stale sustained note alone MUST NOT count as matching a new score beat:
-      // at least one newly struck note must match!
-      if (newExactMatches > 0) {
-        // Also give credit for any simultaneously held notes that belong to this chord
-        // (e.g. LH already holding C3 when RH strikes E4 on a {C3, E4} beat).
-        int totalChordMatches = newExactMatches;
+      // At least one newly struck note must match (prevents stale held notes from advancing).
+      if (newExactEquiv > 0.0) {
+        int heldMatches = 0;
         for (final hMidi in played.midiNotes) {
           if (!playedNew.contains(hMidi) && score.midiNotes.contains(hMidi)) {
-            totalChordMatches++;
+            heldMatches++;
           }
         }
-        final recall = (totalChordMatches / score.midiNotes.length).clamp(0.0, 1.0);
-        final precision = (newExactMatches / playedNew.length).clamp(0.0, 1.0);
-        final f1 = (2.0 * precision * recall) / math.max(1e-6, precision + recall);
-        return 2.0 * f1;
+        final recall = ((newExactEquiv + heldMatches) / score.midiNotes.length).clamp(0.0, 1.0);
+        final precision = (newExactEquiv / playedNew.length).clamp(0.0, 1.0);
+        return 1.2 * precision + 1.0 * recall;
       }
 
       if (newOctaveOffMatches > 0) {
         final precision = (newOctaveOffMatches / playedNew.length).clamp(0.0, 1.0);
-        return 0.35 * precision;
+        return 0.55 * precision;
       }
-      return -1.2;
+      return -1.1;
     }
 
     // Fallback: pitch-class overlap if score page had no stafflines for octave derivation.
@@ -571,39 +709,47 @@ class SequenceScoreFollower {
       if (matches > 0) {
         final recall = (matches / score.pitchClasses.length).clamp(0.0, 1.0);
         final precision = (matches / played.pitchClasses.length).clamp(0.0, 1.0);
-        final f1 = (2.0 * precision * recall) / math.max(1e-6, precision + recall);
-        return 1.8 * f1;
+        return 1.0 * precision + 0.8 * recall;
       }
-      return -1.2;
+      return -1.1;
     }
 
     return -1.0;
   }
 
-  /// Process one newly detected discrete [DetectedPlayedEvent] and return the updated
-  /// [ScoreBeatEvent] if the score position changed (or current beat just matched), or `null`.
+  /// Process one newly detected discrete [DetectedPlayedEvent] causally and return the
+  /// updated [ScoreBeatEvent] if the score position advanced/matched, or `null`.
   ///
-  /// When [limitRecoveryToVisible] is `true`, stuck-cursor re-localization will never look
-  /// outside [visibleBounds] (the events currently visible on screen).
+  /// When [limitRecoveryToVisible] is `true`, far-jump recovery never searches outside
+  /// [visibleBounds] (the events currently visible on screen).
   ScoreBeatEvent? processPlayedEvent(
     DetectedPlayedEvent played, {
     DateTime? nowOverride,
     bool limitRecoveryToVisible = false,
     (int, int)? visibleBounds,
   }) {
-    if (timeline.isEmpty) return null;
+    final n = timeline.length;
+    if (n == 0) return null;
     _didWrapOnLastStep = false;
     _didRelocalizeOnLastStep = false;
 
     final now = nowOverride ?? DateTime.now();
-    bool isRolledMerge = false;
+    final dtMs = _lastEmitTime == null ? 1000 : now.difference(_lastEmitTime!).inMilliseconds;
+    final boundMin = _loopStartIndex ?? 0;
+    final boundMax = _loopEndIndex ?? (n - 1);
 
-    // Merge rolled two-hand chords (notes struck within 180 ms of each other) into
-    // ONE played event so LH + RH landing slightly staggered never double-steps!
+    // Smart rolled-chord merge: ONLY merge a fast consecutive note (< 120 ms) into the
+    // previous chord when the current score beat is a multi-note chord that explains it
+    // AND the next beat does not cleanly match it (so fast 16th-note runs are never swallowed!).
+    final nextIdx = math.min(boundMax, _currentIndex + 1);
+    final explainsCur = eventSimilarity(played, timeline[_currentIndex]) >= 1.1;
+    final explainsNext =
+        nextIdx != _currentIndex && eventSimilarity(played, timeline[nextIdx]) >= 1.1;
     if (_playedHistory.isNotEmpty &&
-        _lastEmitTime != null &&
-        now.difference(_lastEmitTime!) < const Duration(milliseconds: 180)) {
-      isRolledMerge = true;
+        dtMs < 120 &&
+        timeline[_currentIndex].midiNotes.length > 1 &&
+        explainsCur &&
+        !explainsNext) {
       final prev = _playedHistory.last;
       final mergedNew = {...prev.newMidiNotes, ...played.newMidiNotes};
       final mergedAll = {...prev.midiNotes, ...played.midiNotes};
@@ -615,344 +761,304 @@ class SequenceScoreFollower {
         pitchClasses: mergedPcs,
         label: sorted.take(3).map(DetectedPlayedEvent.midiToName).join(' '),
       );
-    } else {
-      _playedHistory.add(played);
-      if (_playedHistory.length > maxHistory) {
-        _playedHistory.removeAt(0);
-      }
       _lastEmitTime = now;
+      return null;
     }
 
-    final latest = _playedHistory.last;
-
-    // If the starting beat hasn't been matched yet and this event matches it strongly,
-    // mark it played without jumping past it!
-    if (!_matchedEventIndices.contains(_currentIndex)) {
-      final curSim = eventSimilarity(latest, timeline[_currentIndex]);
-      if (curSim >= 0.90) {
-        _matchedEventIndices.add(_currentIndex);
-        _stalledEventCount = 0;
-        return timeline[_currentIndex];
-      }
+    _playedHistory.add(played);
+    if (_playedHistory.length > maxHistory) {
+      _playedHistory.removeAt(0);
     }
+    _lastEmitTime = now;
 
-    // If this rolled-chord update still strongly explains _currentIndex (e.g. second hand
-    // of the current chord just landed), stay on _currentIndex instead of jumping ahead!
-    final curExactSim = eventSimilarity(latest, timeline[_currentIndex]);
-
-    final boundMin = _loopStartIndex ?? 0;
-    final boundMax = _loopEndIndex ?? (timeline.length - 1);
-
-    // If a practice loop is active and the musician already completed the final beat of
-    // the section, playing the section's opening note(s) seamlessly wraps back to start!
+    // Practice loop wrap: when the final beat of the loop has been completed and the user
+    // strikes the loop's opening beat, seamlessly wrap back to boundMin.
     if (hasLoopBounds &&
         _currentIndex == boundMax &&
         _matchedEventIndices.contains(boundMax)) {
-      final loopStartSim = eventSimilarity(latest, timeline[boundMin]);
-      if (loopStartSim >= 0.90 && (boundMin != boundMax || _playedHistory.length >= 2)) {
+      final loopStartSim = eventSimilarity(played, timeline[boundMin]);
+      if (loopStartSim >= 1.1 && (boundMin != boundMax || _playedHistory.length >= 2)) {
         _loopCount++;
         _currentIndex = boundMin;
         _sessionStartIndex = boundMin;
         _playedHistory
           ..clear()
-          ..add(latest);
+          ..add(played);
         _matchedEventIndices
           ..clear()
           ..add(boundMin);
         _skippedEventIndices.clear();
         _stalledEventCount = 0;
         _didWrapOnLastStep = true;
+        _resetBeliefAround(boundMin);
         return timeline[_currentIndex];
       }
     }
 
-    // Conservative forward window: +1 normal, +2..+3 ONLY with multi-note history proof,
-    // constrained to the active practice section when looping.
-    final minCand = math.max(boundMin, _currentIndex - 1);
-    final maxCand = math.min(boundMax, _currentIndex + 3);
-
-    final stayScore = _scoreHistoryEndingAt(_currentIndex) + 0.45;
-    int bestPos = _currentIndex;
-    double bestTotal = stayScore;
-
-    for (var pos = minCand; pos <= maxCand; pos++) {
-      if (pos == _currentIndex) continue;
-
-      final latestSim = eventSimilarity(latest, timeline[pos]);
-      // Hard gate #1: latest newly-struck note(s) must genuinely match target beat!
-      if (latestSim < 0.90) continue;
-
-      final step = pos - _currentIndex;
-
-      // Hard gate #2: jumping > 1 beat requires strong multi-note history agreement
-      // (prevents two-hand chord notes from skipping across measures!).
-      if (step == 2 && _playedHistory.length < 3) continue;
-      if (step >= 3 && _playedHistory.length < 4) continue;
-      if (step < 0 && _playedHistory.length < 3) continue;
-
-      // If current beat matches at least as well as the candidate on a rolled-chord update,
-      // don't jump away from it.
-      if (step > 1 && curExactSim >= latestSim) continue;
-
-      final histScore = _scoreHistoryEndingAt(pos);
-
-      final double transitionPenalty;
-      if (step == 1) {
-        transitionPenalty = 0.0;
-      } else if (step == 2) {
-        transitionPenalty = 1.6;
-      } else if (step >= 3) {
-        transitionPenalty = 3.2;
-      } else {
-        transitionPenalty = 2.0;
-      }
-
-      final total = histScore - transitionPenalty;
-      if (total > bestTotal) {
-        bestTotal = total;
-        bestPos = pos;
+    // If the starting beat has not been matched yet and this event strongly explains it,
+    // lock onto it before advancing past it.
+    if (!_matchedEventIndices.contains(_currentIndex)) {
+      final curSim = eventSimilarity(played, timeline[_currentIndex]);
+      if (curSim >= 1.0) {
+        _matchedEventIndices.add(_currentIndex);
+        _stalledEventCount = 0;
+        _resetBeliefAround(_currentIndex);
+        return timeline[_currentIndex];
       }
     }
 
-    if (bestPos != _currentIndex) {
-      if (bestPos > _currentIndex + 1) {
-        for (var s = _currentIndex + 1; s < bestPos; s++) {
-          if (!_matchedEventIndices.contains(s)) {
-            _skippedEventIndices.add(s);
-          }
+    // Causal Online Forward-Viterbi belief update over [boundMin .. boundMax].
+    double globalBest = _negInf;
+    int globalBestIdx = _currentIndex;
+    for (var i = boundMin; i <= boundMax; i++) {
+      if (_belief[i] > globalBest) {
+        globalBest = _belief[i];
+        globalBestIdx = i;
+      }
+    }
+
+    final visMin = (limitRecoveryToVisible && visibleBounds != null)
+        ? math.max(boundMin, visibleBounds.$1)
+        : boundMin;
+    final visMax = (limitRecoveryToVisible && visibleBounds != null)
+        ? math.min(boundMax, visibleBounds.$2)
+        : boundMax;
+
+    // When limitRecoveryToVisible is enabled, prune off-screen zombie belief paths so a
+    // repeated theme from an earlier/later page can never survive and teleport the cursor
+    // off-screen, while keeping a small local margin around _currentIndex for smooth paging.
+    final activeMin = (limitRecoveryToVisible && visibleBounds != null)
+        ? math.max(boundMin, math.min(visMin, _currentIndex - 2))
+        : boundMin;
+    final activeMax = (limitRecoveryToVisible && visibleBounds != null)
+        ? math.min(boundMax, math.max(visMax, _currentIndex + 3))
+        : boundMax;
+
+    final nextBelief = Float64List(n)..fillRange(0, n, _negInf);
+    final nextStreak = Int32List(n);
+
+    for (var j = activeMin; j <= activeMax; j++) {
+      final em = eventSimilarity(played, timeline[j]);
+      final dist = (j - globalBestIdx).abs();
+
+      // Background far-jump floor allows intentional skips/recovery after sustained
+      // multi-note agreement, while blocking off-screen jumps when limitRecoveryToVisible is on.
+      double bestPrev = _negInf;
+      int bestOrigin = -1; // -1 = far jump, 0 = stay, 1/2/3 = fwd step, -2 = back step
+      final allowFarJump = !limitRecoveryToVisible ||
+          (visibleBounds != null && j >= visMin && j <= visMax);
+      if (allowFarJump && dist > 0) {
+        bestPrev = globalBest - (8.2 + math.min(9.0, dist * 0.10));
+        bestOrigin = -1;
+      }
+
+      // Stay on same beat: free on mismatched/extraneous notes so mistakes anchor belief in place,
+      // and gentle when re-striking or rolling notes of the current chord.
+      final stayPen = em <= 0.0
+          ? 0.0
+          : (dtMs < 240 && timeline[j].midiNotes.length > 1)
+              ? 0.20
+              : 0.45;
+      if (_belief[j] > _negInf / 2 && _belief[j] - stayPen > bestPrev) {
+        bestPrev = _belief[j] - stayPen;
+        bestOrigin = 0;
+      }
+      // Step +1 (normal progression; heavily penalized on mismatch so wrong notes never drift)
+      final step1Pen = em <= 0.0 ? 1.60 : 0.0;
+      if (j - 1 >= activeMin &&
+          _belief[j - 1] > _negInf / 2 &&
+          _belief[j - 1] - step1Pen > bestPrev) {
+        bestPrev = _belief[j - 1] - step1Pen;
+        bestOrigin = 1;
+      }
+      // Step +2 (1 missed/masked fast note; blocked from drifting on mismatches)
+      final step2Pen = em <= 0.0 ? 2.80 : 1.20;
+      if (j - 2 >= activeMin &&
+          _belief[j - 2] > _negInf / 2 &&
+          _belief[j - 2] - step2Pen > bestPrev) {
+        bestPrev = _belief[j - 2] - step2Pen;
+        bestOrigin = 2;
+      }
+      // Step +3 (2 missed fast notes; blocked from drifting on mismatches)
+      final step3Pen = em <= 0.0 ? 4.50 : 2.65;
+      if (j - 3 >= activeMin &&
+          _belief[j - 3] > _negInf / 2 &&
+          _belief[j - 3] - step3Pen > bestPrev) {
+        bestPrev = _belief[j - 3] - step3Pen;
+        bestOrigin = 3;
+      }
+      // Step -1 (tiny local step back; blocked from drifting on mismatches)
+      final stepBackPen = em <= 0.0 ? 3.50 : 2.80;
+      if (j + 1 <= activeMax &&
+          _belief[j + 1] > _negInf / 2 &&
+          _belief[j + 1] - stepBackPen > bestPrev) {
+        bestPrev = _belief[j + 1] - stepBackPen;
+        bestOrigin = -2;
+      }
+
+      if (bestPrev > _negInf / 2) {
+        nextBelief[j] = bestPrev + em;
+        final isCleanMatch = em >= 0.90;
+        if (bestOrigin == 1 || bestOrigin == 2) {
+          final prevIdx = j - bestOrigin;
+          nextStreak[j] = isCleanMatch ? (_matchStreak[prevIdx] + 1) : 0;
+        } else if (bestOrigin == 3) {
+          nextStreak[j] = isCleanMatch ? (_matchStreak[j - 3] + 1) : 0;
+        } else if (bestOrigin == 0) {
+          nextStreak[j] = isCleanMatch ? _matchStreak[j] : math.max(0, _matchStreak[j] - 1);
+        } else {
+          // Far jump or backward step starts a fresh sequential confirmation count.
+          nextStreak[j] = isCleanMatch ? 1 : 0;
         }
       }
-      _currentIndex = bestPos;
-      _skippedEventIndices.remove(bestPos);
-      _matchedEventIndices.add(bestPos);
+    }
+
+    // Normalize belief so max == 0.0 (and clear pruned off-screen entries)
+    double maxVal = _negInf;
+    int bestPos = _currentIndex;
+    for (var j = activeMin; j <= activeMax; j++) {
+      if (nextBelief[j] > maxVal) {
+        maxVal = nextBelief[j];
+        bestPos = j;
+      }
+    }
+    if (maxVal > _negInf / 2) {
+      for (var j = boundMin; j <= boundMax; j++) {
+        _matchStreak[j] = nextStreak[j];
+        if (nextBelief[j] > _negInf / 2) {
+          _belief[j] = math.max(-40.0, nextBelief[j] - maxVal);
+        } else {
+          _belief[j] = _negInf;
+        }
+      }
+    }
+
+    final winEm = eventSimilarity(played, timeline[bestPos]);
+    final curEm = eventSimilarity(played, timeline[_currentIndex]);
+    final next1Em =
+        (_currentIndex + 1 <= boundMax) ? eventSimilarity(played, timeline[_currentIndex + 1]) : -1.0;
+    _lastBestCandidateIndex = bestPos;
+    _lastBestCandidateSim = winEm;
+    _lastCurrentIndexSim = curEm;
+    _lastNextIndexSim = next1Em;
+
+    ScoreBeatEvent commitStep(int targetPos, {bool reanchorBelief = false}) {
+      final delta = targetPos - _currentIndex;
+      if (delta.abs() > 10) {
+        _didRelocalizeOnLastStep = true;
+        _matchedEventIndices
+          ..clear()
+          ..add(targetPos);
+        _skippedEventIndices.clear();
+      } else {
+        if (delta > 1) {
+          for (var s = _currentIndex + 1; s < targetPos; s++) {
+            if (!_matchedEventIndices.contains(s)) {
+              _skippedEventIndices.add(s);
+            }
+          }
+        }
+        _skippedEventIndices.remove(targetPos);
+        _matchedEventIndices.add(targetPos);
+      }
+      _currentIndex = targetPos;
+      _stalledEventCount = 0;
+      if (reanchorBelief) {
+        _resetBeliefAround(targetPos);
+      }
+      return timeline[_currentIndex];
+    }
+
+    if (bestPos != _currentIndex) {
+      final delta = bestPos - _currentIndex;
+      final beliefLead = _belief[bestPos] - _belief[_currentIndex];
+      final streak = _matchStreak[bestPos];
+
+      // 1. Normal +1 beat progression: advance immediately on clean match.
+      if (delta == 1 && winEm >= 0.75) {
+        return commitStep(bestPos);
+      }
+
+      // 2. Local anchor protection: if the played note cleanly explains the very next beat (+1)
+      //    or the current beat (e.g. re-striking a chord or repeated bar), NEVER teleport away!
+      if (delta >= 2 || delta <= -1) {
+        if (next1Em >= 1.1 && _currentIndex + 1 <= boundMax) {
+          return commitStep(_currentIndex + 1);
+        }
+        if (curEm >= 1.1) {
+          _matchedEventIndices.add(_currentIndex);
+          _stalledEventCount = 0;
+          return timeline[_currentIndex];
+        }
+      }
+
+      // 3. Single masked/skipped note (+2): allow immediate advance during fluent playing
+      //    when clearly matched, or require 2-note confirmation after a pause/fumble.
+      if (delta == 2 && winEm >= 1.0) {
+        final fluentSkip = dtMs < 700 && winEm >= 1.25 && (beliefLead >= 0.45 || _stalledEventCount >= 1);
+        final confirmedSkip = streak >= 2 && beliefLead >= 0.35;
+        if (fluentSkip || confirmedSkip) {
+          return commitStep(bestPos);
+        }
+      }
+
+      // 4. Medium / large / backward jumps require a genuine sequential forward-progressing
+      //    match streak at the new location (tracked inside the DP so there is zero extra lag
+      //    once belief overtakes the old anchor, while mistakes & wrong notes stay put!).
+      if (winEm >= 0.90) {
+        final requiredStreak = (delta == 3 || delta == -1)
+            ? 2
+            : (delta >= 4 && beliefLead >= 9.5)
+                ? 2
+                : 3;
+        final minLead = delta <= -2 ? 1.5 : (delta >= 4 ? 0.9 : 0.4);
+        if (streak >= requiredStreak && beliefLead >= minLead) {
+          return commitStep(bestPos, reanchorBelief: delta.abs() >= 4 || delta < 0);
+        }
+      }
+    } else if (winEm >= 1.0) {
+      _matchedEventIndices.add(_currentIndex);
       _stalledEventCount = 0;
       return timeline[_currentIndex];
     }
 
-    // Did not advance locally: track stalled distinct played events and run wide/full-score
-    // rhythm-free sequence re-localization if the musician has moved far away from cursor!
-    if (!isRolledMerge) {
-      _stalledEventCount++;
-    }
-    if (_stalledEventCount >= 3 && _playedHistory.length >= 3) {
-      final recovered = _tryRelocalize(
-        boundMin: boundMin,
-        boundMax: boundMax,
-        latest: latest,
-        limitRecoveryToVisible: limitRecoveryToVisible,
-        visibleBounds: visibleBounds,
-      );
-      if (recovered != null) {
-        return recovered;
-      }
-    }
-
+    _stalledEventCount++;
     return null;
   }
+}
 
-  /// Wide / full-score recovery when tracking stalls for 3+ distinct played events
-  /// (e.g., missed notes or musician jumped ahead/back to another measure or page).
-  /// When [limitRecoveryToVisible] is true, search is strictly constrained to [visibleBounds].
-  ScoreBeatEvent? _tryRelocalize({
-    required int boundMin,
-    required int boundMax,
-    required DetectedPlayedEvent latest,
-    bool limitRecoveryToVisible = false,
-    (int, int)? visibleBounds,
-  }) {
-    int searchMin;
-    int searchMax;
-    final int tailCount;
-    if (limitRecoveryToVisible) {
-      if (visibleBounds == null) return null;
-      searchMin = math.max(boundMin, visibleBounds.$1);
-      searchMax = math.min(boundMax, visibleBounds.$2);
-      if (searchMin > searchMax) return null;
-      tailCount = math.min(_playedHistory.length, _stalledEventCount >= 4 ? 5 : 4);
-    } else if (_stalledEventCount >= 5) {
-      searchMin = boundMin;
-      searchMax = boundMax;
-      tailCount = math.min(_playedHistory.length, 6);
-    } else if (_stalledEventCount == 4) {
-      searchMin = math.max(boundMin, _currentIndex - 32);
-      searchMax = math.min(boundMax, _currentIndex + 60);
-      tailCount = math.min(_playedHistory.length, 5);
-    } else {
-      searchMin = math.max(boundMin, _currentIndex - 12);
-      searchMax = math.min(boundMax, _currentIndex + 16);
-      tailCount = math.min(_playedHistory.length, 4);
-    }
+/// Captured live sight-reading audio (WAV), sample-accurate tracked hits, and Mic Follow diagnostics.
+class SightReadingRecording {
+  final String audioPath;
+  final int durationMs;
+  final List<(int timeMs, int eventIndex)> rawHits;
+  final int timelineLength;
+  final int initialEventIndex;
+  final List<MicDiagnosticTraceEntry> diagnosticTrace;
+  final List<MicFollowErrorMarker> flaggedMarkers;
 
-    final stayAlign = _alignTailEndingAt(_currentIndex, tailCount, boundMin);
-    final stayRaw = stayAlign.$1;
-
-    final candidates = <(int pos, double ranked, double raw, List<int> matched)>[];
-    for (var pos = searchMin; pos <= searchMax; pos++) {
-      if (pos == _currentIndex) continue;
-      if (eventSimilarity(latest, timeline[pos]) < 0.90) continue;
-
-      final dist = (pos - _currentIndex).abs();
-      final minStrong = dist <= 12
-          ? 3
-          : dist <= 40
-              ? 4
-              : 5;
-      if (tailCount < minStrong) continue;
-
-      final (rawScore, strongMatches, matchedScoreIndices) =
-          _alignTailEndingAt(pos, tailCount, boundMin);
-      if (strongMatches < minStrong) continue;
-      if (rawScore < tailCount * 0.95) continue;
-      if (rawScore < stayRaw + 2.0) continue;
-
-      final distPenalty = pos > _currentIndex
-          ? math.min(1.2, dist * 0.015)
-          : math.min(1.6, dist * 0.025);
-      candidates.add((pos, rawScore - distPenalty, rawScore, matchedScoreIndices));
-    }
-
-    if (candidates.isEmpty) return null;
-    candidates.sort((a, b) => b.$2.compareTo(a.$2));
-    final best = candidates.first;
-
-    // Require clear margin over any distinct second-best repeat elsewhere in the score.
-    final minMargin = _stalledEventCount >= 6 ? 0.35 : 0.70;
-    for (var i = 1; i < candidates.length; i++) {
-      if ((candidates[i].$1 - best.$1).abs() > 2) {
-        if (best.$2 - candidates[i].$2 < minMargin) {
-          return null;
-        }
-        break;
-      }
-    }
-
-    final targetPos = best.$1;
-    final matchedSet = best.$4.toSet();
-    if (targetPos > _currentIndex && (targetPos - _currentIndex) <= 10) {
-      for (var s = _currentIndex + 1; s < targetPos; s++) {
-        if (!matchedSet.contains(s) && !_matchedEventIndices.contains(s)) {
-          _skippedEventIndices.add(s);
-        }
-      }
-      _matchedEventIndices.addAll(matchedSet);
-      _skippedEventIndices.removeAll(matchedSet);
-    } else {
-      // Far recovery jump: clear stale boxes from the old region and highlight cleanly here.
-      _matchedEventIndices
-        ..clear()
-        ..addAll(matchedSet);
-      _skippedEventIndices.clear();
-    }
-
-    _currentIndex = targetPos;
-    _stalledEventCount = 0;
-    _didRelocalizeOnLastStep = true;
-    return timeline[_currentIndex];
-  }
-
-  /// Rhythm-free DP alignment of the last [tailCount] played events ending specifically
-  /// at [endScorePos], returning `(score, strongMatchCount, matchedScoreIndices)`.
-  (double, int, List<int>) _alignTailEndingAt(
-    int endScorePos,
-    int tailCount,
-    int boundMin,
-  ) {
-    final k = math.min(tailCount, _playedHistory.length);
-    if (k <= 0) return (0.0, 0, const []);
-
-    final historyOffset = _playedHistory.length - k;
-    final sliceStart = math.max(boundMin, endScorePos - (k + 2));
-    final scoreLen = endScorePos - sliceStart + 1;
-    if (scoreLen <= 0) return (-10.0, 0, const []);
-
-    const double skipScorePenalty = -0.95;
-    const double extraPlayedPenalty = -0.95;
-
-    final dp = List<List<double>>.generate(
-      k + 1,
-      (_) => List<double>.filled(scoreLen + 1, double.negativeInfinity),
-    );
-    // Backpointers: 0 = diag, 1 = skipScore (left), 2 = extraPlayed (up)
-    final bt = List<List<int>>.generate(
-      k + 1,
-      (_) => List<int>.filled(scoreLen + 1, 0),
-    );
-    final simGrid = List<List<double>>.generate(
-      k + 1,
-      (_) => List<double>.filled(scoreLen + 1, -1.2),
-    );
-
-    for (var j = 0; j <= scoreLen; j++) {
-      dp[0][j] = 0.0;
-    }
-    for (var i = 1; i <= k; i++) {
-      dp[i][0] = i * extraPlayedPenalty;
-      bt[i][0] = 2;
-    }
-
-    for (var i = 1; i <= k; i++) {
-      final playedEv = _playedHistory[historyOffset + i - 1];
-      for (var j = 1; j <= scoreLen; j++) {
-        final scoreEv = timeline[sliceStart + j - 1];
-        final sim = eventSimilarity(playedEv, scoreEv);
-        simGrid[i][j] = sim;
-
-        final diag = dp[i - 1][j - 1] + sim;
-        final skipScore = dp[i][j - 1] + skipScorePenalty;
-        final extraPlayed = dp[i - 1][j] + extraPlayedPenalty;
-
-        if (i == k && j == scoreLen) {
-          dp[i][j] = diag;
-          bt[i][j] = 0;
-        } else if (diag >= skipScore && diag >= extraPlayed) {
-          dp[i][j] = diag;
-          bt[i][j] = 0;
-        } else if (skipScore >= extraPlayed) {
-          dp[i][j] = skipScore;
-          bt[i][j] = 1;
-        } else {
-          dp[i][j] = extraPlayed;
-          bt[i][j] = 2;
-        }
-      }
-    }
-
-    int strongMatches = 0;
-    final matchedIndices = <int>[];
-    int ci = k;
-    int cj = scoreLen;
-    while (ci > 0 && cj > 0) {
-      final move = bt[ci][cj];
-      if (move == 0) {
-        if (simGrid[ci][cj] >= 0.90) {
-          strongMatches++;
-          matchedIndices.add(sliceStart + cj - 1);
-        }
-        ci--;
-        cj--;
-      } else if (move == 1) {
-        cj--;
-      } else {
-        ci--;
-      }
-    }
-
-    return (dp[k][scoreLen], strongMatches, matchedIndices);
-  }
-
-  /// Rhythm-free dynamic programming alignment comparing `_playedHistory` against
-  /// the past score notes ending specifically at [endScorePos].
-  double _scoreHistoryEndingAt(int endScorePos) {
-    final boundMin = _loopStartIndex ?? 0;
-    return _alignTailEndingAt(endScorePos, _playedHistory.length, boundMin).$1;
-  }
+  const SightReadingRecording({
+    required this.audioPath,
+    required this.durationMs,
+    required this.rawHits,
+    required this.timelineLength,
+    required this.initialEventIndex,
+    this.diagnosticTrace = const [],
+    this.flaggedMarkers = const [],
+  });
 }
 
 /// Live microphone pitch-tracking service that converts mic audio -> discrete exact-MIDI
 /// notes -> rhythm-free sequence-history score alignment to smoothly auto-scroll the strip.
+/// Optionally records live PCM audio to WAV alongside sample-accurate score keyframes and
+/// diagnostic telemetry for offline algorithm tuning.
 class MusicFollowService extends ChangeNotifier {
   static const EventChannel _micChannel =
       EventChannel('com.cheatmusic.cheatmusic_reader/mic_pcm');
+  static const MethodChannel _midiChannel =
+      MethodChannel('com.cheatmusic.cheatmusic_reader/midi');
+  static const EventChannel _midiEventsChannel =
+      EventChannel('com.cheatmusic.cheatmusic_reader/midi_events');
 
   final ValueChanged<ScoreBeatEvent> onEventTracked;
   final ValueChanged<ScoreBeatEvent>? onLoopWrapped;
@@ -960,14 +1066,32 @@ class MusicFollowService extends ChangeNotifier {
   final (int, int)? Function()? visibleBoundsProvider;
 
   MusicFollowState _state = MusicFollowState.idle;
+  MusicInputSource _inputSource = MusicInputSource.microphone;
   String _statusMessage = '';
   String _detectedPitchLabel = '';
+  List<String> _connectedMidiDevices = const [];
   final MidiNoteDetector _detector = MidiNoteDetector();
+  final MidiEventAssembler _midiAssembler = MidiEventAssembler();
   SequenceScoreFollower? _follower;
   StreamSubscription<dynamic>? _micSub;
+  StreamSubscription<dynamic>? _midiSub;
+  Timer? _midiFlushTimer;
   Timer? _autoLoopTimer;
   int? _loopStartIndex;
   int? _loopEndIndex;
+
+  // Live sight-reading & diagnostic recording state (streams raw PCM16 chunks into a WAV file)
+  bool _isRecording = false;
+  RandomAccessFile? _wavFile;
+  String? _recordingPath;
+  int _recordedPcmBytes = 0;
+  int _lastNotifiedRecSec = -1;
+  int _recordingInitialIndex = 0;
+  int _recordingTimelineLength = 0;
+  final List<(int timeMs, int eventIndex)> _recordedHits = [];
+  final List<MicDiagnosticTraceEntry> _diagnosticTrace = [];
+  final List<MicFollowErrorMarker> _flaggedMarkers = [];
+  int _flagCounter = 0;
 
   MusicFollowService({
     required this.onEventTracked,
@@ -977,10 +1101,18 @@ class MusicFollowService extends ChangeNotifier {
   });
 
   MusicFollowState get state => _state;
+  MusicInputSource get inputSource => _inputSource;
   String get statusMessage => _statusMessage;
   String get detectedPitchLabel => _detectedPitchLabel;
+  List<String> get connectedMidiDevices => List.unmodifiable(_connectedMidiDevices);
   bool get isListening => _state == MusicFollowState.listening;
   bool get isActive => _state == MusicFollowState.listening;
+  bool get isMidiActive => isActive && _inputSource == MusicInputSource.midi;
+  bool get isMicActive => isActive && _inputSource == MusicInputSource.microphone;
+  bool get isRecording => _isRecording;
+  int get flaggedErrorCount => _flaggedMarkers.length;
+  int get recordingDurationMs =>
+      ((_recordedPcmBytes ~/ 2) * 1000) ~/ MidiNoteDetector.sampleRate;
   int get currentEventIndex => _follower?.currentIndex ?? 0;
   int get loopCount => _follower?.loopCount ?? 0;
   ScoreBeatEvent? get currentEvent => _follower?.currentEvent;
@@ -988,6 +1120,62 @@ class MusicFollowService extends ChangeNotifier {
   Set<int> get skippedEventIndices => _follower?.skippedEventIndices ?? const {};
 
   static bool get isSupportedPlatform => Platform.isAndroid;
+
+  /// Query currently attached USB/Bluetooth MIDI keyboard names on Android.
+  static Future<List<String>> listMidiDevices() async {
+    if (!isSupportedPlatform) return const [];
+    try {
+      final raw = await _midiChannel.invokeListMethod<dynamic>('listDevices');
+      return raw?.map((e) => e.toString()).toList(growable: false) ?? const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Build a standard 44-byte RIFF/WAVE PCM16 header for [pcmDataBytes] of raw PCM audio.
+  static Uint8List buildWavHeader({
+    required int pcmDataBytes,
+    int sampleRate = MidiNoteDetector.sampleRate,
+    int channels = 1,
+    int bitsPerSample = 16,
+  }) {
+    final byteRate = sampleRate * channels * (bitsPerSample ~/ 8);
+    final blockAlign = channels * (bitsPerSample ~/ 8);
+    final header = Uint8List(44);
+    final bd = ByteData.sublistView(header);
+
+    // "RIFF"
+    header[0] = 0x52;
+    header[1] = 0x49;
+    header[2] = 0x46;
+    header[3] = 0x46;
+    bd.setUint32(4, 36 + pcmDataBytes, Endian.little);
+    // "WAVE"
+    header[8] = 0x57;
+    header[9] = 0x41;
+    header[10] = 0x56;
+    header[11] = 0x45;
+    // "fmt "
+    header[12] = 0x66;
+    header[13] = 0x6D;
+    header[14] = 0x74;
+    header[15] = 0x20;
+    bd.setUint32(16, 16, Endian.little); // PCM subchunk size
+    bd.setUint16(20, 1, Endian.little); // PCM format = 1
+    bd.setUint16(22, channels, Endian.little);
+    bd.setUint32(24, sampleRate, Endian.little);
+    bd.setUint32(28, byteRate, Endian.little);
+    bd.setUint16(32, blockAlign, Endian.little);
+    bd.setUint16(34, bitsPerSample, Endian.little);
+    // "data"
+    header[36] = 0x64;
+    header[37] = 0x61;
+    header[38] = 0x74;
+    header[39] = 0x61;
+    bd.setUint32(40, pcmDataBytes, Endian.little);
+
+    return header;
+  }
 
   void _setState(MusicFollowState next, [String message = '']) {
     _state = next;
@@ -1009,7 +1197,64 @@ class MusicFollowService extends ChangeNotifier {
   void syncToEventIndex(int index) {
     _autoLoopTimer?.cancel();
     _autoLoopTimer = null;
+    final prevIdx = _follower?.currentIndex ?? 0;
     _follower?.syncToIndex(index);
+    if (_isRecording) {
+      final nowMs = recordingDurationMs;
+      final ev = _follower?.currentEvent;
+      _recordedHits.add((nowMs, index));
+      if (index != prevIdx) {
+        _diagnosticTrace.add(
+          MicDiagnosticTraceEntry(
+            timeMs: nowMs,
+            type: 'manual_sync',
+            prevEventIndex: prevIdx,
+            nextEventIndex: index,
+            delta: index - prevIdx,
+            pageIndex: ev?.pageIndex,
+            segmentIndex: ev?.segmentIndex,
+          ),
+        );
+      }
+    }
+    notifyListeners();
+  }
+
+  /// Drop a timestamped user error marker while a recording session is active.
+  void flagDiagnosticError({
+    String issueType = MicFollowIssueTypes.jumpedAhead,
+    String note = '',
+  }) {
+    if (!_isRecording) return;
+    final nowMs = recordingDurationMs;
+    final evIdx = currentEventIndex;
+    final ev = currentEvent;
+    _flagCounter++;
+    _flaggedMarkers.add(
+      MicFollowErrorMarker(
+        id: 'user_${nowMs}_$_flagCounter',
+        timeMs: nowMs,
+        eventIndex: evIdx,
+        pageIndex: ev?.pageIndex ?? 0,
+        segmentIndex: ev?.segmentIndex ?? 0,
+        heardLabel: _detectedPitchLabel,
+        autoDetected: false,
+        issueType: issueType,
+        note: note,
+      ),
+    );
+    _diagnosticTrace.add(
+      MicDiagnosticTraceEntry(
+        timeMs: nowMs,
+        type: 'error_flag',
+        label: _detectedPitchLabel,
+        prevEventIndex: evIdx,
+        nextEventIndex: evIdx,
+        delta: 0,
+        pageIndex: ev?.pageIndex,
+        segmentIndex: ev?.segmentIndex,
+      ),
+    );
     notifyListeners();
   }
 
@@ -1054,6 +1299,7 @@ class MusicFollowService extends ChangeNotifier {
     }
 
     await stop();
+    _inputSource = MusicInputSource.microphone;
     _detector.reset();
     _loopStartIndex = loopStartIndex;
     _loopEndIndex = loopEndIndex;
@@ -1069,6 +1315,8 @@ class MusicFollowService extends ChangeNotifier {
       _micSub = _micChannel.receiveBroadcastStream().listen(
         _onPcmChunk,
         onError: (Object err) {
+          _finalizeWavFileSync();
+          _isRecording = false;
           _setState(MusicFollowState.error, 'Mic error: $err');
           unawaited(_micSub?.cancel());
           _micSub = null;
@@ -1081,14 +1329,176 @@ class MusicFollowService extends ChangeNotifier {
     }
   }
 
+  /// Start live USB / Bluetooth MIDI keyboard score following (no mic permission required).
+  Future<void> startMidi({
+    required List<ScoreBeatEvent> timeline,
+    int initialIndex = 0,
+    int? loopStartIndex,
+    int? loopEndIndex,
+  }) async {
+    if (!isSupportedPlatform) {
+      _setState(MusicFollowState.error, 'USB & Bluetooth MIDI input is available on Android.');
+      return;
+    }
+    if (timeline.isEmpty) {
+      _setState(MusicFollowState.error, 'No labeled notes in this score to follow.');
+      return;
+    }
+
+    await stop();
+    _inputSource = MusicInputSource.midi;
+    _midiAssembler.reset();
+    _loopStartIndex = loopStartIndex;
+    _loopEndIndex = loopEndIndex;
+    _follower = SequenceScoreFollower(
+      timeline,
+      initialIndex: initialIndex,
+      loopStartIndex: loopStartIndex,
+      loopEndIndex: loopEndIndex,
+    );
+    _detectedPitchLabel = '';
+    _connectedMidiDevices = await listMidiDevices();
+
+    try {
+      _midiSub = _midiEventsChannel.receiveBroadcastStream().listen(
+        _onMidiEvent,
+        onError: (Object err) {
+          _setState(MusicFollowState.error, 'MIDI error: $err');
+          unawaited(_midiSub?.cancel());
+          _midiSub = null;
+        },
+        cancelOnError: true,
+      );
+      final msg = _connectedMidiDevices.isEmpty
+          ? 'Waiting for USB or Bluetooth MIDI keyboard...'
+          : 'MIDI connected: ${_connectedMidiDevices.join(", ")}';
+      _setState(MusicFollowState.listening, msg);
+    } catch (e) {
+      _setState(MusicFollowState.error, 'Could not start MIDI listener: $e');
+    }
+  }
+
+  /// Start live sight-reading recording: captures mic audio to [outputWavPath] while tracking
+  /// the score in real time and recording sample-accurate `(timeMs, eventIndex)` keyframes.
+  Future<bool> startRecording({
+    required List<ScoreBeatEvent> timeline,
+    required String outputWavPath,
+    int initialIndex = 0,
+    int? loopStartIndex,
+    int? loopEndIndex,
+  }) async {
+    await start(
+      timeline: timeline,
+      initialIndex: initialIndex,
+      loopStartIndex: loopStartIndex,
+      loopEndIndex: loopEndIndex,
+    );
+    if (_state != MusicFollowState.listening) return false;
+
+    try {
+      final raf = await File(outputWavPath).open(mode: FileMode.write);
+      await raf.writeFrom(buildWavHeader(pcmDataBytes: 0));
+      _wavFile = raf;
+      _recordingPath = outputWavPath;
+      _recordedPcmBytes = 0;
+      _lastNotifiedRecSec = 0;
+      _recordingInitialIndex = _follower?.currentIndex ?? initialIndex;
+      _recordingTimelineLength = timeline.length;
+      _recordedHits
+        ..clear()
+        ..add((0, _recordingInitialIndex));
+      _diagnosticTrace.clear();
+      _flaggedMarkers.clear();
+      _flagCounter = 0;
+      _isRecording = true;
+      _statusMessage = 'Recording sight-reading...';
+      notifyListeners();
+      return true;
+    } catch (e) {
+      await stop();
+      _setState(MusicFollowState.error, 'Could not start recording: $e');
+      return false;
+    }
+  }
+
+  /// Stop an active sight-reading recording, finalize the WAV header on disk, and return
+  /// the captured audio path, keyframes, and full Mic Follow diagnostic trace.
+  Future<SightReadingRecording?> stopRecording() async {
+    if (!_isRecording) {
+      await stop();
+      return null;
+    }
+    final path = _recordingPath;
+    final durMs = recordingDurationMs;
+    final hits = List<(int, int)>.from(_recordedHits);
+    final trace = List<MicDiagnosticTraceEntry>.from(_diagnosticTrace);
+    final markers = List<MicFollowErrorMarker>.from(_flaggedMarkers);
+    final tlLen = _recordingTimelineLength;
+    final initIdx = _recordingInitialIndex;
+    if (hits.isEmpty || hits.last.$1 < durMs) {
+      hits.add((durMs, currentEventIndex));
+    }
+
+    await stop();
+
+    if (path == null || durMs < 200) {
+      if (path != null) {
+        try {
+          await File(path).delete();
+        } catch (_) {}
+      }
+      return null;
+    }
+    return SightReadingRecording(
+      audioPath: path,
+      durationMs: durMs,
+      rawHits: hits,
+      timelineLength: tlLen,
+      initialEventIndex: initIdx,
+      diagnosticTrace: trace,
+      flaggedMarkers: markers,
+    );
+  }
+
+  void _finalizeWavFileSync() {
+    final raf = _wavFile;
+    _wavFile = null;
+    if (raf == null) return;
+    try {
+      raf.setPositionSync(0);
+      raf.writeFromSync(buildWavHeader(pcmDataBytes: _recordedPcmBytes));
+      raf.flushSync();
+    } catch (_) {
+    } finally {
+      try {
+        raf.closeSync();
+      } catch (_) {}
+    }
+  }
+
   void _scheduleAutoLoopWrap() {
     _autoLoopTimer?.cancel();
     _autoLoopTimer = Timer(const Duration(milliseconds: 650), () {
       if (_state != MusicFollowState.listening) return;
       final follower = _follower;
       if (follower == null || !follower.isAtCompletedLoopEnd) return;
+      final prevIdx = follower.currentIndex;
       final startEv = follower.resetToLoopStart(incrementLoop: true);
       if (startEv != null) {
+        if (_isRecording) {
+          _diagnosticTrace.add(
+            MicDiagnosticTraceEntry(
+              timeMs: recordingDurationMs,
+              type: 'loop_wrap',
+              prevEventIndex: prevIdx,
+              nextEventIndex: startEv.index,
+              delta: startEv.index - prevIdx,
+              didWrap: true,
+              pageIndex: startEv.pageIndex,
+              segmentIndex: startEv.segmentIndex,
+            ),
+          );
+        }
         onLoopWrapped?.call(startEv);
         onEventTracked(startEv);
         notifyListeners();
@@ -1096,8 +1506,95 @@ class MusicFollowService extends ChangeNotifier {
     });
   }
 
+  void _onMidiEvent(dynamic raw) {
+    if (_state != MusicFollowState.listening || raw is! Map) return;
+    final type = raw['type']?.toString() ?? '';
+    if (type == 'devices') {
+      final devs = (raw['devices'] as List?)?.map((e) => e.toString()).toList(growable: false) ??
+          const <String>[];
+      _connectedMidiDevices = devs;
+      _statusMessage = devs.isEmpty
+          ? 'Waiting for USB or Bluetooth MIDI keyboard...'
+          : 'MIDI connected: ${devs.join(", ")}';
+      notifyListeners();
+      return;
+    }
+
+    if (type == 'note_on' || type == 'note_off') {
+      final note = (raw['note'] as num?)?.toInt();
+      final velocity = (raw['velocity'] as num?)?.toInt() ?? 0;
+      if (note == null) return;
+      processMidiNoteMessage(
+        isNoteOn: type == 'note_on' && velocity > 0,
+        midiNote: note,
+        velocity: velocity,
+      );
+    }
+  }
+
+  /// Process one MIDI Note On / Note Off message through [MidiEventAssembler] and the active
+  /// [SequenceScoreFollower]. Exposed for deterministic unit tests as well as live MIDI input.
+  void processMidiNoteMessage({
+    required bool isNoteOn,
+    required int midiNote,
+    int velocity = 100,
+    DateTime? nowOverride,
+    bool flushImmediately = false,
+  }) {
+    final immediate = _midiAssembler.handleNote(
+      isNoteOn: isNoteOn,
+      midiNote: midiNote,
+      velocity: velocity,
+      nowOverride: nowOverride,
+    );
+
+    final nextLabel = _midiAssembler.activeLabel;
+    if (nextLabel != _detectedPitchLabel) {
+      _detectedPitchLabel = nextLabel;
+      notifyListeners();
+    }
+
+    if (immediate != null) {
+      _dispatchPlayedEvent(immediate, nowOverride: nowOverride);
+    }
+
+    if (isNoteOn && velocity > 0) {
+      _midiFlushTimer?.cancel();
+      if (flushImmediately) {
+        final flushed = _midiAssembler.flushPending();
+        if (flushed != null) {
+          _dispatchPlayedEvent(flushed, nowOverride: nowOverride);
+        }
+      } else {
+        _midiFlushTimer = Timer(
+          const Duration(milliseconds: MidiEventAssembler.chordWindowMs),
+          () {
+            if (_state != MusicFollowState.listening) return;
+            final flushed = _midiAssembler.flushPending();
+            if (flushed != null) {
+              _dispatchPlayedEvent(flushed);
+            }
+          },
+        );
+      }
+    }
+  }
+
   void _onPcmChunk(dynamic raw) {
     if (_state != MusicFollowState.listening || raw is! Uint8List) return;
+
+    if (_isRecording && _wavFile != null) {
+      try {
+        _wavFile!.writeFromSync(raw);
+        _recordedPcmBytes += raw.length;
+        final sec = recordingDurationMs ~/ 1000;
+        if (sec != _lastNotifiedRecSec) {
+          _lastNotifiedRecSec = sec;
+          notifyListeners();
+        }
+      } catch (_) {}
+    }
+
     final playedEvent = _detector.pushPcm16Bytes(raw);
 
     final nextLabel = _detector.currentActiveLabel;
@@ -1107,47 +1604,118 @@ class MusicFollowService extends ChangeNotifier {
     }
 
     if (playedEvent != null) {
-      final follower = _follower;
-      final limitVis = limitRecoveryToVisibleProvider?.call() ?? false;
-      final visBounds = limitVis ? visibleBoundsProvider?.call() : null;
-      final matched = follower?.processPlayedEvent(
-        playedEvent,
-        limitRecoveryToVisible: limitVis,
-        visibleBounds: visBounds,
+      _dispatchPlayedEvent(playedEvent);
+    }
+  }
+
+  void _dispatchPlayedEvent(DetectedPlayedEvent playedEvent, {DateTime? nowOverride}) {
+    final follower = _follower;
+    if (follower == null) return;
+    final prevIdx = follower.currentIndex;
+    final limitVis = limitRecoveryToVisibleProvider?.call() ?? false;
+    final visBounds = visibleBoundsProvider?.call();
+    final matched = follower.processPlayedEvent(
+      playedEvent,
+      nowOverride: nowOverride,
+      limitRecoveryToVisible: limitVis,
+      visibleBounds: limitVis ? visBounds : null,
+    );
+
+    if (_isRecording) {
+      final tl = follower.timeline;
+      final expectedPrev = (prevIdx >= 0 && prevIdx < tl.length)
+          ? (tl[prevIdx].midiNotes.toList()..sort())
+          : const <int>[];
+      final expectedNext = (matched != null)
+          ? (matched.midiNotes.toList()..sort())
+          : (prevIdx + 1 < tl.length
+              ? (tl[prevIdx + 1].midiNotes.toList()..sort())
+              : const <int>[]);
+      _diagnosticTrace.add(
+        MicDiagnosticTraceEntry(
+          timeMs: recordingDurationMs,
+          type: 'detected',
+          newMidiNotes: (playedEvent.newMidiNotes.toList()..sort()),
+          allMidiNotes: (playedEvent.midiNotes.toList()..sort()),
+          label: playedEvent.label,
+          rms: _inputSource == MusicInputSource.microphone ? _detector.lastFrameRms : null,
+          maxMag: _inputSource == MusicInputSource.microphone ? _detector.lastFrameMaxMag : null,
+          prevEventIndex: prevIdx,
+          nextEventIndex: matched?.index,
+          delta: matched != null ? matched.index - prevIdx : 0,
+          bestCandidateIndex: follower.lastBestCandidateIndex,
+          bestCandidateSim: follower.lastBestCandidateSim,
+          currentIndexSim: follower.lastCurrentIndexSim,
+          nextIndexSim: follower.lastNextIndexSim,
+          stalledCount: follower.stalledEventCount,
+          didRelocalize: follower.didRelocalizeOnLastStep,
+          didWrap: follower.didWrapOnLastStep,
+          visibleBounds: visBounds != null ? [visBounds.$1, visBounds.$2] : null,
+          expectedPrevMidis: expectedPrev,
+          expectedNextMidis: expectedNext,
+          pageIndex: matched?.pageIndex ??
+              (prevIdx >= 0 && prevIdx < tl.length ? tl[prevIdx].pageIndex : null),
+          segmentIndex: matched?.segmentIndex ??
+              (prevIdx >= 0 && prevIdx < tl.length ? tl[prevIdx].segmentIndex : null),
+        ),
       );
-      if (matched != null && follower != null) {
-        if (follower.didWrapOnLastStep) {
-          _autoLoopTimer?.cancel();
-          _autoLoopTimer = null;
-          onLoopWrapped?.call(matched);
-        }
-        onEventTracked(matched);
-        if (follower.isAtCompletedLoopEnd) {
-          _scheduleAutoLoopWrap();
-        } else {
-          _autoLoopTimer?.cancel();
-          _autoLoopTimer = null;
-        }
-        notifyListeners();
+    }
+
+    if (matched != null) {
+      if (_isRecording) {
+        _recordedHits.add((recordingDurationMs, matched.index));
       }
+      if (follower.didWrapOnLastStep) {
+        _autoLoopTimer?.cancel();
+        _autoLoopTimer = null;
+        onLoopWrapped?.call(matched);
+      }
+      onEventTracked(matched);
+      if (follower.isAtCompletedLoopEnd) {
+        _scheduleAutoLoopWrap();
+      } else {
+        _autoLoopTimer?.cancel();
+        _autoLoopTimer = null;
+      }
+      notifyListeners();
     }
   }
 
   Future<void> stop() async {
     _autoLoopTimer?.cancel();
     _autoLoopTimer = null;
+    _midiFlushTimer?.cancel();
+    _midiFlushTimer = null;
     await _micSub?.cancel();
     _micSub = null;
+    await _midiSub?.cancel();
+    _midiSub = null;
+    _midiAssembler.reset();
+    _finalizeWavFileSync();
+    final wasRec = _isRecording;
+    _isRecording = false;
+    _recordingPath = null;
+    _recordedPcmBytes = 0;
+    _lastNotifiedRecSec = -1;
+    _recordedHits.clear();
+    _diagnosticTrace.clear();
+    _flaggedMarkers.clear();
+    _flagCounter = 0;
     _detectedPitchLabel = '';
     if (_state != MusicFollowState.idle) {
       _setState(MusicFollowState.idle, '');
+    } else if (wasRec) {
+      notifyListeners();
     }
   }
 
   @override
   void dispose() {
     _autoLoopTimer?.cancel();
+    _midiFlushTimer?.cancel();
+    _finalizeWavFileSync();
     unawaited(_micSub?.cancel());
+    unawaited(_midiSub?.cancel());
     super.dispose();
   }
 }

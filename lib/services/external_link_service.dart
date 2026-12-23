@@ -5,10 +5,13 @@ import 'package:material_ui/material_ui.dart';
 
 /// Official CheatMusic community & custom conversion links + native URL launcher.
 class ExternalLinkService {
+  static const String websiteUrl = 'https://cheatmusic.org';
   static const String patreonUrl =
       'https://patreon.com/CheatMusic?utm_medium=unknown&utm_source=join_link&utm_campaign=creatorshare_creator&utm_content=copyLink';
   static const String customConversionUrl =
       'https://cheatmusic.org/products/custom-conversion';
+  static const String sightReadingTrainerUrl =
+      'https://cheatmusic.org/pages/sight-reading-trainer';
 
   static const MethodChannel _channel =
       MethodChannel('com.cheatmusic.cheatmusic_reader/links');
@@ -49,7 +52,7 @@ class ExternalLinkService {
     return opened;
   }
 
-  /// Show a modal bottom sheet featuring CheatMusic's Patreon & Custom Conversion links.
+  /// Show a modal bottom sheet featuring CheatMusic's website, Patreon & Custom Conversion links.
   static void showLinksSheet(BuildContext context) {
     showModalBottomSheet<void>(
       context: context,
@@ -73,7 +76,7 @@ class ExternalLinkService {
   }
 }
 
-/// Reusable card list linking to CheatMusic Patreon and Custom Sheet Conversion.
+/// Reusable card list linking to CheatMusic website, Patreon, Custom Conversion, and Sight Reading Trainer.
 class CheatMusicLinksSection extends StatelessWidget {
   final bool showDragHandle;
   final bool compact;
@@ -110,10 +113,19 @@ class CheatMusicLinksSection extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         _LinkCard(
+          icon: Icons.open_in_browser_rounded,
+          iconColor: const Color(0xFF40C4FF),
+          title: 'Convert your sheet music using free and open source software',
+          subtitle: 'cheatmusic.org',
+          url: ExternalLinkService.websiteUrl,
+          compact: compact,
+        ),
+        const SizedBox(height: 8),
+        _LinkCard(
           icon: Icons.favorite_rounded,
           iconColor: const Color(0xFFFF6B6B),
-          title: 'Support CheatMusic on Patreon',
-          subtitle: 'Get access to scores, updates, and support development',
+          title: 'Subscribe to my Patreon for lower rates on converting your sheet music',
+          subtitle: 'patreon.com/CheatMusic',
           url: ExternalLinkService.patreonUrl,
           compact: compact,
         ),
@@ -124,6 +136,15 @@ class CheatMusicLinksSection extends StatelessWidget {
           title: 'Request a Custom Conversion',
           subtitle: 'Have your own sheet music converted at cheatmusic.org',
           url: ExternalLinkService.customConversionUrl,
+          compact: compact,
+        ),
+        const SizedBox(height: 8),
+        _LinkCard(
+          icon: Icons.piano_rounded,
+          iconColor: const Color(0xFFFFB74D),
+          title: 'Try the Sight Reading Trainer',
+          subtitle: 'cheatmusic.org/pages/sight-reading-trainer',
+          url: ExternalLinkService.sightReadingTrainerUrl,
           compact: compact,
         ),
       ],

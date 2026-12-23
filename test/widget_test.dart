@@ -6,25 +6,35 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart';
 import 'package:cheatmusic_reader/models/cmusic_models.dart';
 import 'package:cheatmusic_reader/models/color_schemes.dart';
+import 'package:cheatmusic_reader/models/composer_pack.dart';
 import 'package:cheatmusic_reader/models/practice_section.dart';
 import 'package:cheatmusic_reader/rendering/barline_framing.dart';
 import 'package:cheatmusic_reader/rendering/sheet_painter.dart';
 import 'package:cheatmusic_reader/rendering/stave_focus_framing.dart';
 import 'package:cheatmusic_reader/rendering/stave_strip_framing.dart';
 import 'package:cheatmusic_reader/screens/cmusic_reader_screen.dart';
+import 'package:cheatmusic_reader/screens/composers_store_screen.dart';
 import 'package:cheatmusic_reader/screens/library_screen.dart';
 import 'package:cheatmusic_reader/services/audio_sync_service.dart';
 import 'package:cheatmusic_reader/services/cmusic_archive_service.dart';
+import 'package:cheatmusic_reader/services/composer_catalog_service.dart';
 import 'package:cheatmusic_reader/services/external_link_service.dart';
 import 'package:cheatmusic_reader/services/library_service.dart';
+import 'package:cheatmusic_reader/services/mic_follow_diagnostics.dart';
 import 'package:cheatmusic_reader/services/music_follow_service.dart';
 import 'package:cheatmusic_reader/services/settings_service.dart';
+import 'package:cheatmusic_reader/services/starter_scores_service.dart';
 import 'package:cheatmusic_reader/services/undo_manager.dart';
-import 'package:cheatmusic_reader/services/voice_command_service.dart';
 import 'package:cheatmusic_reader/widgets/add_mode_bar.dart';
+import 'package:cheatmusic_reader/widgets/continuous_sheet_viewport.dart';
 import 'package:cheatmusic_reader/widgets/display_settings_sheet.dart';
 import 'package:cheatmusic_reader/widgets/edit_inspector.dart';
+import 'package:cheatmusic_reader/widgets/horizontal_stave_strip_viewport.dart';
+import 'package:cheatmusic_reader/widgets/mic_follow_diagnostic_sheet.dart';
+import 'package:cheatmusic_reader/widgets/reader_overlay_bars.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -269,65 +279,6 @@ void main() {
     expect(areas[3].centerY, closeTo(1900, 5));
     expect(areas[0].rowsOnPage, 4);
     expect(StaveFocusFraming.findClosestIndex(areas, 0, 1320), 2);
-  });
-
-  test('VoiceCommandService parses Vosk partial/final JSON and ignores [unk]', () {
-    expect(
-      VoiceCommandService.parseCommandFromVoskJson('{"partial": "next"}'),
-      VoiceCommand.next,
-    );
-    expect(
-      VoiceCommandService.parseCommandFromVoskJson('{"text": "[unk] next"}'),
-      VoiceCommand.next,
-    );
-    expect(
-      VoiceCommandService.parseCommandFromVoskJson('{"partial": "back"}'),
-      VoiceCommand.previous,
-    );
-    expect(
-      VoiceCommandService.parseCommandFromVoskJson('{"text": "previous"}'),
-      VoiceCommand.previous,
-    );
-    expect(
-      VoiceCommandService.parseCommandFromVoskJson('{"partial": "[unk]"}'),
-      isNull,
-    );
-  });
-
-  test('VoiceCommandService does not double-fire across partial updates and delayed final result', () {
-    final fired = <VoiceCommand>[];
-    final svc = VoiceCommandService(
-      onCommand: fired.add,
-      cooldown: const Duration(milliseconds: 1200),
-    );
-    final t0 = DateTime(2026, 1, 1, 12, 0, 0);
-
-    // Partial triggers once
-    svc.handleVoskPayload('{"partial": "next"}', isFinal: false, nowOverride: t0, bypassListeningCheck: true);
-    // Same utterance still lingering past cooldown (e.g. piano audio adds [unk]) -> must NOT re-fire
-    svc.handleVoskPayload(
-      '{"partial": "next [unk]"}',
-      isFinal: false,
-      nowOverride: t0.add(const Duration(seconds: 2)),
-      bypassListeningCheck: true,
-    );
-    // Final result arrives even later -> must NOT re-fire
-    svc.handleVoskPayload(
-      '{"text": "next [unk]"}',
-      isFinal: true,
-      nowOverride: t0.add(const Duration(seconds: 3)),
-      bypassListeningCheck: true,
-    );
-    expect(fired, [VoiceCommand.next]);
-
-    // After final result ended the utterance, a genuinely new command fires once
-    svc.handleVoskPayload(
-      '{"partial": "back"}',
-      isFinal: false,
-      nowOverride: t0.add(const Duration(seconds: 4)),
-      bypassListeningCheck: true,
-    );
-    expect(fired, [VoiceCommand.next, VoiceCommand.previous]);
   });
 
   test('LibraryService.compareNatural orders numbers naturally (1, 2, 3, 10, 100, 101)', () {
@@ -1075,16 +1026,31 @@ void main() {
       );
       await pumpUntilFound(tester, find.text('Horizontal Scroll'));
 
-      // Toggle Horizontal Scroll mode on
+      // Top-right bar should not show redundant audio import or removed voice control icons
+      expect(find.byTooltip('Sync Audio File & Export Video'), findsNothing);
+      expect(find.byTooltip('Voice Control ("next" / "back")'), findsNothing);
+
+      // Toggle Horizontal Scroll mode on -> bottom bar starts collapsed and uncluttered
       await tester.tap(find.text('Horizontal Scroll'));
       await tester.pumpAndSettle();
 
       expect(find.text('Stave 1/2 • P1'), findsOneWidget);
+      expect(find.text('Tools'), findsOneWidget);
+      expect(find.text('Mic Follow'), findsNothing);
+
+      // Expand Horizontal Scroll tools drawer and verify all controls with zero overflow on 320px
+      await tester.tap(find.text('Tools'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Hide Tools'), findsOneWidget);
       expect(find.text('Loop'), findsOneWidget);
       expect(find.text('Mic Follow'), findsOneWidget);
+      expect(find.text('MIDI'), findsOneWidget);
+      expect(find.text('Record'), findsOneWidget);
       expect(find.text('Audio'), findsOneWidget);
       expect(find.text('Video'), findsOneWidget);
       expect(find.text('Boxes'), findsOneWidget);
+      expect(find.text('Cursor'), findsOneWidget);
       expect(find.text('Pad 35%'), findsOneWidget);
 
       // Open Practice Sections sheet and verify presets + zero overflow on 320px screen
@@ -1103,6 +1069,14 @@ void main() {
       await tester.tap(find.text('Pad 35%'));
       await tester.pumpAndSettle();
       expect(find.text('Stave Top & Bottom Padding'), findsOneWidget);
+
+      // Dismiss sheet and collapse tools drawer cleanly
+      Navigator.of(tester.element(find.text('Stave Top & Bottom Padding'))).pop();
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Hide Tools'));
+      await tester.pumpAndSettle();
+      expect(find.text('Tools'), findsOneWidget);
+      expect(find.text('Mic Follow'), findsNothing);
     } finally {
       await tester.runAsync(() => tempDir.delete(recursive: true));
     }
@@ -1246,12 +1220,13 @@ void main() {
     expect(follower.loopCount, 1);
   });
 
-  testWidgets('Patreon and Custom Conversion links render in Library & Display Settings without overflow',
+  testWidgets('Open-source, Patreon, and Custom Conversion links render in order without overflow',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final settings = AppSettings();
     await settings.load();
 
+    expect(ExternalLinkService.websiteUrl, 'https://cheatmusic.org');
     expect(
       ExternalLinkService.patreonUrl,
       'https://patreon.com/CheatMusic?utm_medium=unknown&utm_source=join_link&utm_campaign=creatorshare_creator&utm_content=copyLink',
@@ -1260,8 +1235,12 @@ void main() {
       ExternalLinkService.customConversionUrl,
       'https://cheatmusic.org/products/custom-conversion',
     );
+    expect(
+      ExternalLinkService.sightReadingTrainerUrl,
+      'https://cheatmusic.org/pages/sight-reading-trainer',
+    );
 
-    tester.view.physicalSize = const Size(320, 568);
+    tester.view.physicalSize = const Size(320, 640);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -1276,8 +1255,21 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Support CheatMusic on Patreon'), findsOneWidget);
-    expect(find.text('Request a Custom Conversion'), findsOneWidget);
+    final websiteFinder = find.text('Convert your sheet music using free and open source software');
+    final patreonFinder = find.text(
+      'Subscribe to my Patreon for lower rates on converting your sheet music',
+    );
+    final customFinder = find.text('Request a Custom Conversion');
+    final trainerFinder = find.text('Try the Sight Reading Trainer');
+
+    expect(websiteFinder, findsOneWidget);
+    expect(patreonFinder, findsOneWidget);
+    expect(customFinder, findsOneWidget);
+    expect(trainerFinder, findsOneWidget);
+
+    expect(tester.getTopLeft(websiteFinder).dy, lessThan(tester.getTopLeft(patreonFinder).dy));
+    expect(tester.getTopLeft(patreonFinder).dy, lessThan(tester.getTopLeft(customFinder).dy));
+    expect(tester.getTopLeft(customFinder).dy, lessThan(tester.getTopLeft(trainerFinder).dy));
   });
 
   test('SequenceScoreFollower detects stalled tracking and recovers when user jumps far ahead or back', () {
@@ -1463,12 +1455,1115 @@ void main() {
 
     expect(find.text('Horizontal Scroll'), findsOneWidget);
     expect(find.text('Limit Stuck Recovery to Screen'), findsOneWidget);
-    expect(settings.limitRecoveryToScreen, isFalse);
+    expect(settings.limitRecoveryToScreen, isTrue);
 
     await tester.ensureVisible(find.text('Limit Stuck Recovery to Screen'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Limit Stuck Recovery to Screen'));
     await tester.pumpAndSettle();
-    expect(settings.limitRecoveryToScreen, isTrue);
+    expect(settings.limitRecoveryToScreen, isFalse);
+  });
+
+  test('AudioScoreAligner tracks steady-tempo notes via live note follower with even bar durations', () {
+    const sr = AudioScoreAligner.sampleRate; // 22050
+    // Build a 4-measure steady-tempo 4/4 score on 1 page (1 stave, 5 barlines -> 4 measures).
+    final barLetters = [
+      ['c', 'd', 'e', 'g'], // Bar 0
+      ['f', 'e', 'd', 'c'], // Bar 1
+      ['g', 'a', 'b', 'c'], // Bar 2
+      ['a', 'f', 'd', 'g'], // Bar 3
+    ];
+    final barMidis = [
+      [60, 62, 64, 67],
+      [65, 64, 62, 60],
+      [67, 69, 71, 72],
+      [69, 65, 62, 67],
+    ];
+    final barXs = [100.0, 400.0, 700.0, 1000.0, 1300.0];
+    final barlines = barXs
+        .map(
+          (x) => CmusicFeature(
+            topleft: CmusicPoint(x - 2, 200),
+            bottomright: CmusicPoint(x + 2, 420),
+            center: CmusicPoint(x, 310),
+            type: 'barline',
+          ),
+        )
+        .toList();
+    final notes = <CmusicNote>[];
+    const beatFracs = [0.10, 0.35, 0.60, 0.85];
+    for (var m = 0; m < 4; m++) {
+      final lx = barXs[m];
+      final rx = barXs[m + 1];
+      for (var k = 0; k < 4; k++) {
+        final nx = lx + (rx - lx) * beatFracs[k];
+        notes.add(
+          CmusicNote(
+            topleft: CmusicPoint(nx - 8, 280),
+            bottomright: CmusicPoint(nx + 8, 300),
+            center: CmusicPoint(nx, 290),
+            letter: barLetters[m][k],
+          ),
+        );
+      }
+    }
+    final doc = CmusicDocument(
+      formatVersion: 1,
+      fileName: 'SteadyTempoTest',
+      numPages: 1,
+      imageWidths: [1400],
+      imageHeights: [1000],
+      letterColorsBgr: {},
+      typeColorsBgr: {},
+      interpretTrebleAsAlto: false,
+      interpretBassAsTenor: false,
+      pages: [
+        CmusicPage(
+          index: 0,
+          imageEntry: 'page_0.png',
+          bwImageEntry: null,
+          width: 1400,
+          height: 1000,
+          barlines: barlines,
+          notes: notes,
+        ),
+      ],
+      sourcePath: '/tmp/steady.cmusic',
+    );
+
+    final segments = StaveStripFraming.extractAll(doc);
+    final timeline = StaveStripFraming.buildScoreTimeline(doc, segments);
+    final measures = StaveStripFraming.buildScoreMeasures(doc, segments, timeline);
+    expect(measures.length, 4);
+    expect(timeline.length, 16);
+
+    // Synthesize 2.0s leading silence + 4 steady 2.0s measures (0.5s per beat) + 1.5s trailing silence.
+    final leadSamples = (sr * 2.0).round();
+    final beatSamples = (sr * 0.5).round();
+    final trailSamples = (sr * 1.5).round();
+    final totalSamples = leadSamples + 4 * 4 * beatSamples + trailSamples;
+    final pcmBytes = Uint8List(totalSamples * 2);
+    final bd = ByteData.sublistView(pcmBytes);
+
+    var writeSample = leadSamples;
+    for (var m = 0; m < 4; m++) {
+      for (var k = 0; k < 4; k++) {
+        final f0 = MidiNoteDetector.midiToHz(barMidis[m][k]);
+        for (var i = 0; i < beatSamples; i++) {
+          final t = i / sr;
+          final env = i < 400 ? (i / 400.0) : math.exp(-3.0 * t);
+          final s = 0.45 *
+              env *
+              (math.sin(2 * math.pi * f0 * t) +
+                  0.40 * math.sin(2 * math.pi * f0 * 2 * t) +
+                  0.15 * math.sin(2 * math.pi * f0 * 3 * t));
+          bd.setInt16(writeSample * 2, (s * 32767).round().clamp(-32768, 32767), Endian.little);
+          writeSample++;
+        }
+      }
+    }
+
+    final durationMs = ((totalSamples * 1000) / sr).round();
+    final keyframes = AudioScoreAligner.alignPcmBytesToScore(pcmBytes, timeline, durationMs);
+    expect(keyframes.length, greaterThanOrEqualTo(4));
+
+    // Leading silence should be respected (first onset near 2.0s, not at 0s)
+    final firstOnsetMs = AudioScoreAligner.timeMsForEventIndex(keyframes, 0);
+    expect(firstOnsetMs, inInclusiveRange(1750, 2300));
+
+    // Measure durations across barlines (start of bar m -> start of bar m+1) should stay steady (~2.0s)
+    final barStartTimes = [
+      for (final m in measures)
+        AudioScoreAligner.timeMsForEventIndex(keyframes, m.firstEventIndex),
+    ];
+    for (var m = 0; m < measures.length - 1; m++) {
+      final barDurMs = barStartTimes[m + 1] - barStartTimes[m];
+      expect(barDurMs, inInclusiveRange(1750, 2250));
+    }
+
+    // Playhead interpolation must move monotonically forward across the piece
+    double? prevFracX;
+    for (var t = firstOnsetMs; t <= barStartTimes.last + 1500; t += 200) {
+      final fIdx = AudioScoreAligner.fractionalEventIndexAt(keyframes, t);
+      final pos = AudioScoreAligner.stripPositionForFractionalEvent(timeline, fIdx);
+      expect(pos, isNotNull);
+      if (prevFracX != null) {
+        expect(pos!.fracX, greaterThanOrEqualTo(prevFracX - 1e-6));
+      }
+      prevFracX = pos!.fracX;
+    }
+  });
+
+  testWidgets('ComposersStoreScreen lists 36 composers, filters cleanly, and opens from LibraryScreen',
+      (tester) async {
+    expect(kComposerPacks.length, 36);
+    expect(kComposerPacks.map((p) => p.id).toSet().length, 36);
+    for (final pack in kComposerPacks) {
+      expect(pack.productUrl, startsWith('https://cheatmusic.org/'));
+    }
+
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: LibraryScreen(settings: settings),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // File select screen should not show the color palette button
+    expect(find.byIcon(Icons.palette_outlined), findsNothing);
+    expect(find.byTooltip('Color Schemes'), findsNothing);
+
+    // Navigate via the app bar Store action button on narrow 320px screen
+    final storeAction = find.byTooltip('Composers Store');
+    expect(storeAction, findsOneWidget);
+    await tester.tap(storeAction);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ComposersStoreScreen), findsOneWidget);
+    expect(find.text('Composers Store'), findsOneWidget);
+    expect(find.text('36 Composer Collections'), findsOneWidget);
+
+    // Search narrows down to Bach and card does not show an era tag
+    await tester.enterText(find.byType(TextField), 'Bach');
+    await tester.pumpAndSettle();
+    expect(find.text('Johann Sebastian Bach'), findsOneWidget);
+    expect(find.text('Frédéric Chopin'), findsNothing);
+    expect(
+      find.descendant(of: find.byType(Card), matching: find.text('Baroque')),
+      findsNothing,
+    );
+
+    // Clear search and test era chip filtering
+    await tester.tap(find.byIcon(Icons.clear_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ChoiceChip, 'Baroque'));
+    await tester.pumpAndSettle();
+    expect(find.text('Johann Sebastian Bach'), findsOneWidget);
+    expect(find.text('Claude Debussy'), findsNothing);
+  });
+
+  test('AudioSyncService supports increasing and formatting playback speed', () async {
+    final svc = AudioSyncService(onScrollFrame: (_, _) {});
+    addTearDown(svc.dispose);
+
+    expect(svc.playbackSpeed, 1.0);
+    expect(
+      AudioSyncService.supportedPlaybackSpeeds,
+      containsAll(<double>[1.0, 1.25, 1.5, 2.0]),
+    );
+    expect(AudioSyncService.formatSpeedLabel(1.0), '1×');
+    expect(AudioSyncService.formatSpeedLabel(1.25), '1.25×');
+    expect(AudioSyncService.formatSpeedLabel(1.5), '1.5×');
+    expect(AudioSyncService.formatSpeedLabel(2.0), '2×');
+
+    await svc.setPlaybackSpeed(1.5);
+    expect(svc.playbackSpeed, 1.5);
+
+    await svc.setPlaybackSpeed(5.0);
+    expect(svc.playbackSpeed, 3.0);
+
+    await svc.setPlaybackSpeed(0.1);
+    expect(svc.playbackSpeed, 0.5);
+  });
+
+  testWidgets('DisplaySettingsSheet toggles Show Playhead Cursor and persists setting',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+    await settings.setHorizontalStaveStrip(true);
+    expect(settings.showPlayheadCursor, isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: DisplaySettingsSheet(settings: settings, showReaderControls: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final cursorTile = find.text('Show Playhead Cursor');
+    expect(cursorTile, findsOneWidget);
+    await tester.ensureVisible(cursorTile);
+    await tester.pumpAndSettle();
+    await tester.tap(cursorTile);
+    await tester.pumpAndSettle();
+    expect(settings.showPlayheadCursor, isFalse);
+
+    final reloaded = AppSettings();
+    await reloaded.load();
+    expect(reloaded.showPlayheadCursor, isFalse);
+  });
+
+  test('MusicFollowService WAV header and AudioSyncService.loadRecordedSession preserve partial sight-read bounds',
+      () async {
+    // 1. Validate 44-byte RIFF/WAVE PCM16 header
+    const pcmBytes = 44100; // 1.0s at 22050 Hz, 16-bit mono
+    final header = MusicFollowService.buildWavHeader(pcmDataBytes: pcmBytes);
+    expect(header.length, 44);
+    expect(String.fromCharCodes(header.sublist(0, 4)), 'RIFF');
+    expect(String.fromCharCodes(header.sublist(8, 12)), 'WAVE');
+    expect(String.fromCharCodes(header.sublist(12, 16)), 'fmt ');
+    expect(String.fromCharCodes(header.sublist(36, 40)), 'data');
+    final bd = ByteData.sublistView(header);
+    expect(bd.getUint32(4, Endian.little), 36 + pcmBytes);
+    expect(bd.getUint16(20, Endian.little), 1); // PCM
+    expect(bd.getUint16(22, Endian.little), 1); // mono
+    expect(bd.getUint32(24, Endian.little), 22050);
+    expect(bd.getUint16(34, Endian.little), 16);
+    expect(bd.getUint32(40, Endian.little), pcmBytes);
+
+    // 2. Partial sight-reading session (events 5..12 out of 30) should NOT jump to event 29
+    final timeline = List<ScoreBeatEvent>.generate(
+      30,
+      (i) => ScoreBeatEvent(
+        index: i,
+        segmentIndex: 0,
+        pageIndex: 0,
+        segmentFracX: i / 30.0,
+        nativeX: i * 40.0,
+        midiNotes: {60 + (i % 12)},
+        pitchClasses: {i % 12},
+        chromaTemplate: Float64List(12),
+      ),
+    );
+    final rec = SightReadingRecording(
+      audioPath: '/tmp/fake_sightread.wav',
+      durationMs: 8000,
+      rawHits: const [
+        (0, 5),
+        (1200, 6),
+        (2200, 7),
+        (3300, 8),
+        (4400, 9),
+        (5500, 10),
+        (6500, 12),
+      ],
+      timelineLength: timeline.length,
+      initialEventIndex: 5,
+    );
+
+    final svc = AudioSyncService(onScrollFrame: (_, _) {});
+    addTearDown(svc.dispose);
+    final ok = await svc.loadRecordedSession(
+      recording: rec,
+      displayName: 'Test Score (Sight-Read)',
+      timeline: timeline,
+      deleteOnUnload: false,
+    );
+    expect(ok, isTrue);
+    expect(svc.hasAudio, isTrue);
+    expect(svc.audioName, 'Test Score (Sight-Read)');
+    expect(svc.keyframes.first.eventIndex, 5);
+    expect(svc.keyframes.last.eventIndex, 12);
+    expect(svc.keyframes.last.timeMs, 8000);
+  });
+
+  test('MidiEventAssembler batches simultaneous chord attacks and tracks score cleanly via MusicFollowService',
+      () {
+    final assembler = MidiEventAssembler();
+    var t = DateTime(2026, 1, 1, 12, 0, 0);
+
+    // Strike C3 (48) and E4 (64) 12ms apart -> batched into one chord event
+    expect(assembler.handleNote(isNoteOn: true, midiNote: 48, velocity: 90, nowOverride: t), isNull);
+    t = t.add(const Duration(milliseconds: 12));
+    expect(assembler.handleNote(isNoteOn: true, midiNote: 64, velocity: 95, nowOverride: t), isNull);
+
+    final chordEv = assembler.flushPending();
+    expect(chordEv, isNotNull);
+    expect(chordEv!.newMidiNotes, {48, 64});
+    expect(chordEv.midiNotes, {48, 64});
+
+    // Release E4 while holding C3, then strike G4 (67) -> only G4 is newly struck, C3 remains held
+    assembler.handleNote(isNoteOn: false, midiNote: 64, velocity: 0, nowOverride: t);
+    t = t.add(const Duration(milliseconds: 300));
+    assembler.handleNote(isNoteOn: true, midiNote: 67, velocity: 100, nowOverride: t);
+    final nextEv = assembler.flushPending();
+    expect(nextEv, isNotNull);
+    expect(nextEv!.newMidiNotes, {67});
+    expect(nextEv.midiNotes, {48, 67});
+
+    // Wire through MusicFollowService.processMidiNoteMessage against a 3-beat score
+    final timeline = [
+      ScoreBeatEvent(
+        index: 0,
+        segmentIndex: 0,
+        pageIndex: 0,
+        segmentFracX: 0.1,
+        nativeX: 100,
+        midiNotes: const {48, 64},
+        pitchClasses: const {0, 4},
+        chromaTemplate: Float64List(12),
+      ),
+      ScoreBeatEvent(
+        index: 1,
+        segmentIndex: 0,
+        pageIndex: 0,
+        segmentFracX: 0.4,
+        nativeX: 300,
+        midiNotes: const {67},
+        pitchClasses: const {7},
+        chromaTemplate: Float64List(12),
+      ),
+      ScoreBeatEvent(
+        index: 2,
+        segmentIndex: 0,
+        pageIndex: 0,
+        segmentFracX: 0.7,
+        nativeX: 500,
+        midiNotes: const {72},
+        pitchClasses: const {0},
+        chromaTemplate: Float64List(12),
+      ),
+    ];
+
+    final tracked = <int>[];
+    final svc = MusicFollowService(onEventTracked: (ev) => tracked.add(ev.index));
+    addTearDown(svc.dispose);
+    svc.updateTimeline(timeline, initialIndex: 0);
+
+    var mt = DateTime(2026, 1, 1, 13, 0, 0);
+    svc.processMidiNoteMessage(isNoteOn: true, midiNote: 48, nowOverride: mt);
+    svc.processMidiNoteMessage(
+      isNoteOn: true,
+      midiNote: 64,
+      nowOverride: mt.add(const Duration(milliseconds: 10)),
+      flushImmediately: true,
+    );
+    expect(svc.currentEventIndex, 0);
+
+    mt = mt.add(const Duration(milliseconds: 400));
+    svc.processMidiNoteMessage(
+      isNoteOn: true,
+      midiNote: 67,
+      nowOverride: mt,
+      flushImmediately: true,
+    );
+    expect(svc.currentEventIndex, 1);
+
+    mt = mt.add(const Duration(milliseconds: 400));
+    svc.processMidiNoteMessage(
+      isNoteOn: true,
+      midiNote: 72,
+      nowOverride: mt,
+      flushImmediately: true,
+    );
+    expect(svc.currentEventIndex, 2);
+    expect(tracked, [0, 1, 2]);
+  });
+
+  test('LibraryService.extractZipBundle unpacks .cmusic and .pdf safely and blocks Zip Slip & junk',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('cheatmusic_zip_test_');
+    addTearDown(() async {
+      if (await tempDir.exists()) await tempDir.delete(recursive: true);
+    });
+
+    final archive = Archive()
+      ..addFile(ArchiveFile('Bach Pack/Invention 1.cmusic', 4, [1, 2, 3, 4]))
+      ..addFile(ArchiveFile('Bach Pack/Sub/Sonata.pdf', 3, [5, 6, 7]))
+      ..addFile(ArchiveFile('__MACOSX/._Invention 1.cmusic', 2, [9, 9]))
+      ..addFile(ArchiveFile('.DS_Store', 2, [8, 8]))
+      ..addFile(ArchiveFile('../../evil.cmusic', 2, [6, 6]))
+      ..addFile(ArchiveFile('Bach Pack/README.txt', 5, utf8.encode('hello')));
+
+    final zipBytes = ZipEncoder().encode(archive);
+    final zipFile = File('${tempDir.path}/Bach Pack.zip');
+    await zipFile.writeAsBytes(zipBytes);
+
+    final destRoot = Directory('${tempDir.path}/library');
+    await destRoot.create();
+
+    final res = await LibraryService.extractZipBundle(
+      zipPath: zipFile.path,
+      destinationRoot: destRoot.path,
+    );
+
+    expect(res.cmusicCount, 1);
+    expect(res.pdfCount, 1);
+    expect(res.totalCount, 2);
+    expect(await File('${res.targetDirectory}/Invention 1.cmusic').exists(), isTrue);
+    expect(await File('${res.targetDirectory}/Sub/Sonata.pdf').exists(), isTrue);
+    expect(await File('${tempDir.path}/evil.cmusic').exists(), isFalse);
+  });
+
+  test('Bundled starter .cmusic scores install cleanly and open with valid pages and notes',
+      () async {
+    expect(StarterScoresService.starterAssetPaths.length, greaterThanOrEqualTo(2));
+    for (final assetPath in StarterScoresService.starterAssetPaths) {
+      final f = File(assetPath);
+      expect(await f.exists(), isTrue, reason: 'Missing bundled starter asset: $assetPath');
+      final session = await CmusicArchiveSession.open(f.path);
+      expect(session.document.pages, isNotEmpty);
+      final totalNotes =
+          session.document.pages.fold<int>(0, (sum, p) => sum + (p.notes?.length ?? 0));
+      expect(totalNotes, greaterThan(50));
+    }
+  });
+
+  test('ComposerCatalogService fetches remote JSON, caches locally, and falls back when offline',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+
+    final remotePayload = jsonEncode({
+      'updatedAt': '2026-12-22',
+      'composers': [
+        {
+          'id': 'bach',
+          'name': 'Johann Sebastian Bach',
+          'era': 'baroque',
+          'summary': 'Complete keyboard works (.cmusic)',
+          'productUrl': 'https://cheatmusic.org/products/bach-complete',
+          'workCount': 142,
+          'priceLabel': '\$19',
+          'badge': 'Popular',
+        },
+        {
+          'id': 'bad-entry',
+          'name': 'Invalid Non-HTTPS',
+          'era': 'classical',
+          'productUrl': 'http://insecure.example.com/nope',
+        },
+      ],
+    });
+
+    final okClient = MockClient((_) async => http.Response(remotePayload, 200));
+    final service = ComposerCatalogService(httpClient: okClient);
+
+    final fetched = await service.fetchRemote();
+    expect(fetched.source, ComposerCatalogSource.remote);
+    expect(fetched.updatedAt, '2026-12-22');
+    expect(fetched.packs.length, 1);
+    expect(fetched.packs.first.id, 'bach');
+    expect(fetched.packs.first.workCount, 142);
+    expect(fetched.packs.first.priceLabel, '\$19');
+    expect(fetched.packs.first.badge, 'Popular');
+
+    // Offline client should now serve the cached remote catalog instead of failing
+    final offlineClient = MockClient((_) async => throw const SocketException('offline'));
+    final offlineService = ComposerCatalogService(httpClient: offlineClient);
+    final cached = await offlineService.fetchRemote();
+    expect(cached.source, ComposerCatalogSource.cached);
+    expect(cached.packs.length, 1);
+    expect(cached.packs.first.productUrl, 'https://cheatmusic.org/products/bach-complete');
+  });
+
+  test('ComposerCatalogService parses Shopify https://cheatmusic.org/products.json Collection items cleanly',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+    expect(
+      ComposerCatalogService.defaultCatalogUrl,
+      'https://cheatmusic.org/products.json?limit=250',
+    );
+
+    final shopifyJson = jsonEncode({
+      'products': [
+        {
+          'id': 1001,
+          'title': 'Frédéric Chopin Collection',
+          'handle': 'chopin-collection',
+          'body_html':
+              '<p>All Nocturnes &amp; Études in <strong>.cmusic</strong> format.</p>'
+                  '<ul><li>Pieces: 120</li><li>Total Pages: 1,450</li></ul>',
+          'updated_at': '2026-12-20T10:00:00Z',
+          'tags': ['Piano'],
+          'images': [
+            {'src': 'https://cdn.shopify.com/s/files/1/chopin-cover.jpg'},
+          ],
+          'variants': [
+            {'price': '14.99', 'compare_at_price': '24.99'},
+          ],
+        },
+        {
+          'id': 1002,
+          'title': 'Bach Complete Collection',
+          'handle': 'bach-collection',
+          'body_html': '<p>Includes 48 pieces across 612 pages of colored sheet music.</p>',
+          'updated_at': '2026-12-21T10:00:00Z',
+          'tags': ['Baroque'],
+          'images': [
+            {'src': 'https://cdn.shopify.com/s/files/1/bach-cover.jpg'},
+          ],
+          'variants': [
+            {'price': '19.00', 'compare_at_price': null},
+          ],
+        },
+        {
+          'id': 1003,
+          'title': 'Custom Conversion',
+          'handle': 'custom-conversion',
+          'body_html': '<p>Convert your own PDF</p>',
+          'variants': [
+            {'price': '5.00'},
+          ],
+        },
+        {
+          'id': 1004,
+          'title': 'Moonlight Sonata Single Sheet',
+          'handle': 'moonlight-sonata',
+          'body_html': '<p>1 piece, 14 pages</p>',
+          'variants': [
+            {'price': '2.00'},
+          ],
+        },
+      ],
+    });
+
+    final client = MockClient((req) async {
+      expect(req.url.toString(), 'https://cheatmusic.org/products.json?limit=250');
+      return http.Response(shopifyJson, 200);
+    });
+    final service = ComposerCatalogService(httpClient: client);
+    final res = await service.fetchRemote();
+
+    expect(res.source, ComposerCatalogSource.remote);
+    // Only products containing "Collection" are included, sorted alphabetically
+    expect(res.packs.length, 2);
+
+    expect(res.packs[0].id, 'bach-collection');
+    expect(res.packs[0].era, ComposerEra.baroque);
+    expect(res.packs[0].imageUrl, 'https://cdn.shopify.com/s/files/1/bach-cover.jpg');
+    expect(res.packs[0].workCount, 48);
+    expect(res.packs[0].pageCount, 612);
+    expect(res.packs[0].summary, '48 pieces • 612 pages');
+    expect(res.packs[0].priceLabel, '\$19');
+    expect(res.packs[0].badge, isNull);
+    expect(res.packs[0].productUrl, 'https://cheatmusic.org/products/bach-collection');
+
+    expect(res.packs[1].id, 'chopin-collection');
+    expect(res.packs[1].era, ComposerEra.romantic);
+    expect(res.packs[1].imageUrl, 'https://cdn.shopify.com/s/files/1/chopin-cover.jpg');
+    expect(res.packs[1].workCount, 120);
+    expect(res.packs[1].pageCount, 1450);
+    expect(res.packs[1].summary, '120 pieces • 1,450 pages');
+    expect(res.packs[1].priceLabel, '\$14.99');
+    expect(res.packs[1].badge, 'Sale');
+  });
+
+  testWidgets('Switching between Horizontal and Vertical scroll preserves stave position instead of resetting to page start',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+    await settings.setHorizontalStaveStrip(true);
+
+    tester.view.physicalSize = const Size(900, 480);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    const bachPath =
+        'assets/starter_scores/Bach - Two-Part Invention No. 1 in C major, BWV 772.cmusic';
+    expect(File(bachPath).existsSync(), isTrue);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: CmusicReaderScreen(filePath: bachPath, settings: settings),
+      ),
+    );
+
+    // Wait for async document open + horizontal strip mount
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+      if (find.byType(HorizontalStaveStripViewport).evaluate().isNotEmpty) break;
+    }
+    expect(find.byType(HorizontalStaveStripViewport), findsOneWidget);
+
+    final stripState = tester.state<HorizontalStaveStripViewportState>(
+      find.byType(HorizontalStaveStripViewport),
+    );
+    final segments = stripState.widget.segments;
+    expect(segments.length, greaterThanOrEqualTo(4));
+
+    // Move to a mid-page stave (stave index 3, not stave 0 and not start of page!)
+    final targetSegIdx = segments.length > 5 ? 4 : segments.length - 1;
+    final targetSeg = segments[targetSegIdx];
+    stripState.scrollToPosition(
+      StripPosition(segmentIndex: targetSegIdx, fracX: 0.45),
+      animate: false,
+    );
+    await tester.pump();
+
+    // Switch Horizontal -> Vertical scroll
+    await settings.setHorizontalStaveStrip(false);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ContinuousSheetViewport), findsOneWidget);
+    final vertState = tester.state<ContinuousSheetViewportState>(
+      find.byType(ContinuousSheetViewport),
+    );
+    final vertAnchor = vertState.getCurrentVerticalAnchor(viewportFracY: 0.40);
+    expect(vertAnchor, isNotNull);
+    expect(vertAnchor!.$1, targetSeg.pageIndex);
+    final expectedCenterY = (targetSeg.coreTopY + targetSeg.coreBottomY) * 0.5;
+    // Anchor must be close to the stave center (not reset to 0 / top of page!)
+    expect((vertAnchor.$2 - expectedCenterY).abs(), lessThan(260.0));
+
+    // Switch Vertical -> Horizontal scroll: must preserve the exact same stave (and mid-stave fracX!)
+    await settings.setHorizontalStaveStrip(true);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(HorizontalStaveStripViewport), findsOneWidget);
+    final restoredStrip = tester.state<HorizontalStaveStripViewportState>(
+      find.byType(HorizontalStaveStripViewport),
+    );
+    final restoredPos = restoredStrip.getCurrentPlayheadPosition();
+    expect(restoredPos.segmentIndex, targetSegIdx);
+    expect(restoredPos.fracX, closeTo(0.45, 0.08));
+  });
+
+  testWidgets('Vertical scroll enables Mic Follow in landscape and hides it in portrait',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+    await settings.setHorizontalStaveStrip(false);
+    await settings.setContinuousScroll(true);
+
+    const bachPath =
+        'assets/starter_scores/Bach - Two-Part Invention No. 1 in C major, BWV 772.cmusic';
+
+    // Portrait: Mic Follow chip should NOT clutter vertical scroll bar
+    tester.view.physicalSize = const Size(400, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: CmusicReaderScreen(filePath: bachPath, settings: settings),
+      ),
+    );
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+      if (find.byType(ContinuousSheetViewport).evaluate().isNotEmpty) break;
+    }
+    expect(find.byType(ContinuousSheetViewport), findsOneWidget);
+    expect(find.text('Mic Follow'), findsNothing);
+
+    // Rotate to Landscape: Mic Follow chip MUST appear in vertical scroll mode!
+    tester.view.physicalSize = const Size(920, 480);
+    await tester.pumpAndSettle();
+    expect(find.text('Mic Follow'), findsOneWidget);
+
+    // Verify vertical viewport visible bounds and closest-event lookup work cleanly
+    final vertState = tester.state<ContinuousSheetViewportState>(
+      find.byType(ContinuousSheetViewport),
+    );
+    final bounds = vertState.getVisibleEventBounds();
+    expect(bounds, isNotNull);
+    expect(bounds!.$2, greaterThan(bounds.$1));
+    expect(vertState.findClosestEventAtViewport(), inInclusiveRange(bounds.$1, bounds.$2));
+  });
+
+  testWidgets('MicFollowDiagnosticExporter auto-detects jumps, builds valid .zip, and diagnostic UI renders cleanly',
+      (tester) async {
+    final timeline = List<ScoreBeatEvent>.generate(
+      80,
+      (i) => ScoreBeatEvent(
+        index: i,
+        segmentIndex: i ~/ 10,
+        pageIndex: i ~/ 40,
+        segmentFracX: (i % 10) / 10.0,
+        nativeX: 100.0 + (i % 10) * 100.0,
+        midiNotes: {60 + (i % 12)},
+        pitchClasses: {i % 12},
+        chromaTemplate: Float64List(12),
+      ),
+    );
+
+    final trace = <MicDiagnosticTraceEntry>[
+      const MicDiagnosticTraceEntry(
+        timeMs: 1000,
+        type: 'detected',
+        newMidiNotes: [60],
+        allMidiNotes: [60],
+        label: 'C4',
+        rms: 0.08,
+        maxMag: 120.5,
+        prevEventIndex: 0,
+        nextEventIndex: 1,
+        delta: 1,
+        bestCandidateIndex: 1,
+        bestCandidateSim: 2.2,
+        currentIndexSim: -1.1,
+        nextIndexSim: 2.2,
+      ),
+      // Big forward jump (+32 beats)
+      const MicDiagnosticTraceEntry(
+        timeMs: 4200,
+        type: 'detected',
+        newMidiNotes: [64],
+        allMidiNotes: [64],
+        label: 'E4',
+        rms: 0.11,
+        maxMag: 145.0,
+        prevEventIndex: 10,
+        nextEventIndex: 42,
+        delta: 32,
+        bestCandidateIndex: 42,
+        bestCandidateSim: 1.9,
+        currentIndexSim: -1.1,
+        nextIndexSim: -1.1,
+        didRelocalize: true,
+        pageIndex: 1,
+        segmentIndex: 4,
+      ),
+      // User scrolled back manually to rescue cursor
+      const MicDiagnosticTraceEntry(
+        timeMs: 5600,
+        type: 'manual_sync',
+        prevEventIndex: 42,
+        nextEventIndex: 11,
+        delta: -31,
+        pageIndex: 0,
+        segmentIndex: 1,
+      ),
+      // Big backward jump (-8 beats) without a nearby user flag
+      const MicDiagnosticTraceEntry(
+        timeMs: 9100,
+        type: 'detected',
+        newMidiNotes: [62],
+        allMidiNotes: [62],
+        label: 'D4',
+        prevEventIndex: 18,
+        nextEventIndex: 10,
+        delta: -8,
+        pageIndex: 0,
+        segmentIndex: 1,
+      ),
+    ];
+
+    // User tapped Flag Jump 1.2s after the +32 jump
+    final userFlags = <MicFollowErrorMarker>[
+      const MicFollowErrorMarker(
+        id: 'user_5400_1',
+        timeMs: 5400,
+        eventIndex: 42,
+        pageIndex: 1,
+        segmentIndex: 4,
+        heardLabel: 'E4',
+        autoDetected: false,
+        issueType: MicFollowIssueTypes.jumpedAhead,
+        note: 'Still on bar 3, page 1',
+      ),
+    ];
+
+    final merged = MicFollowDiagnosticExporter.mergeWithAutoDetectedJumps(
+      userMarkers: userFlags,
+      trace: trace,
+      timeline: timeline,
+    );
+    // Should merge user flag with the +32 jump (2 markers total, not 3)
+    expect(merged.length, 2);
+    expect(merged[0].autoDetected, isFalse);
+    expect(merged[0].fromEventIndex, 10);
+    expect(merged[0].delta, 32);
+    expect(merged[1].autoDetected, isTrue);
+    expect(merged[1].issueType, MicFollowIssueTypes.jumpedBack);
+    expect(merged[1].delta, -8);
+
+    // Build and inspect the .zip bundle
+    late Directory tempDir;
+    late File zipFile;
+    await tester.runAsync(() async {
+      tempDir = await Directory.systemTemp.createTemp('mic_diag_test_');
+      final wavFile = File('${tempDir.path}/audio.wav');
+      final pcm = Uint8List(4410); // 100 ms of PCM16
+      final wavBytes = Uint8List(44 + pcm.length)
+        ..setRange(0, 44, MusicFollowService.buildWavHeader(pcmDataBytes: pcm.length))
+        ..setRange(44, 44 + pcm.length, pcm);
+      await wavFile.writeAsBytes(wavBytes);
+
+      final session = MicFollowDiagnosticSession(
+        audioPath: wavFile.path,
+        durationMs: 12000,
+        scoreFileName: 'Bach Invention 1',
+        readerMode: 'vertical_scroll_landscape',
+        orientation: 'landscape',
+        limitRecoveryToScreen: false,
+        initialEventIndex: 0,
+        timeline: timeline,
+        trace: trace,
+        markers: merged,
+        sessionNotes: 'Upright piano, phone on music stand',
+      );
+      zipFile = await MicFollowDiagnosticExporter.buildDiagnosticZip(
+        session,
+        outputZipPath: '${tempDir.path}/report.zip',
+      );
+
+      final decoded = ZipDecoder().decodeBytes(await zipFile.readAsBytes());
+      final names = decoded.map((f) => f.name).toSet();
+      expect(names, containsAll(<String>['summary.txt', 'session.json', 'audio.wav']));
+
+      final summaryText = utf8.decode(
+        decoded.firstWhere((f) => f.name == 'summary.txt').content as List<int>,
+      );
+      expect(summaryText, contains('Bach Invention 1'));
+      expect(summaryText, contains('Upright piano'));
+      expect(summaryText, contains('Still on bar 3, page 1'));
+      expect(summaryText, contains('Manual Scroll Rescues'));
+
+      final jsonMap = jsonDecode(
+        utf8.decode(decoded.firstWhere((f) => f.name == 'session.json').content as List<int>),
+      ) as Map<String, dynamic>;
+      expect(jsonMap['schemaVersion'], 1);
+      expect(jsonMap['readerMode'], 'vertical_scroll_landscape');
+      expect((jsonMap['scoreTimeline'] as List).length, 80);
+      expect((jsonMap['trace'] as List).length, 4);
+      expect((jsonMap['errorMarkers'] as List).length, 2);
+
+      final extractedWav = decoded.firstWhere((f) => f.name == 'audio.wav').content as List<int>;
+      expect(extractedWav.length, wavBytes.length);
+    });
+    addTearDown(() => tester.runAsync(() => tempDir.delete(recursive: true)));
+
+    // Verify SightReadRecordBar Flag Jump button + MicFollowDiagnosticSheet UI without overflow
+    int flags = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: StatefulBuilder(
+          builder: (ctx, setState) => Scaffold(
+            body: Column(
+              children: [
+                SightReadRecordBar(
+                  recordingDurationMs: 12000,
+                  flaggedErrorCount: flags,
+                  showBoxes: false,
+                  showCursor: true,
+                  onStopAndSave: () {},
+                  onFlagError: () => setState(() => flags++),
+                  onToggleBoxes: (_) {},
+                  onToggleCursor: (_) {},
+                ),
+                Expanded(
+                  child: MicFollowDiagnosticSheet(
+                    recording: SightReadingRecording(
+                      audioPath: '${tempDir.path}/audio.wav',
+                      durationMs: 12000,
+                      rawHits: const [(0, 0), (4200, 42)],
+                      timelineLength: timeline.length,
+                      initialEventIndex: 0,
+                      diagnosticTrace: trace,
+                      flaggedMarkers: userFlags,
+                    ),
+                    scoreFileName: 'Bach Invention 1',
+                    readerMode: 'vertical_scroll_landscape',
+                    orientation: 'landscape',
+                    limitRecoveryToScreen: false,
+                    timeline: timeline,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Flag Jump'), findsOneWidget);
+    await tester.tap(find.text('Flag Jump'));
+    await tester.pump();
+    expect(find.text('Flag Jump (1)'), findsOneWidget);
+    expect(find.text('Mic Follow Session Report'), findsOneWidget);
+    expect(find.text('Save & Share Report (.zip)'), findsOneWidget);
+  });
+
+  test('MidiNoteDetector rejects broadband thumps and SequenceScoreFollower stays anchored during sight-reading mistakes without ping-ponging',
+      () {
+    // 1. Broadband noise / hammer thump (low spectral tonality) must not emit bogus chord events.
+    final detector = MidiNoteDetector();
+    final rng = math.Random(42);
+    int bogusEvents = 0;
+    for (var frame = 0; frame < 12; frame++) {
+      final noise = List<double>.generate(1024, (_) => (rng.nextDouble() * 2.0 - 1.0) * 0.08);
+      if (detector.pushSamples(noise) != null) {
+        bogusEvents++;
+      }
+    }
+    expect(bogusEvents, 0);
+
+    // 2. Identical repeated bars (e.g. Chopin Mazurka): re-trying notes of bar 1 or hitting wrong
+    //    notes while searching must keep the cursor anchored in bar 1 instead of jumping to bar 2.
+    ScoreBeatEvent chordEv(int idx, Set<int> midis) => ScoreBeatEvent(
+          index: idx,
+          segmentIndex: idx ~/ 8,
+          pageIndex: 0,
+          segmentFracX: (idx % 8) / 8.0,
+          nativeX: 100.0 + (idx % 8) * 90.0,
+          midiNotes: midis,
+          pitchClasses: midis.map((m) => m % 12).toSet(),
+          chromaTemplate: Float64List(12),
+        );
+    DetectedPlayedEvent struck(Set<int> midis) => DetectedPlayedEvent(
+          midiNotes: midis,
+          newMidiNotes: midis,
+          pitchClasses: midis.map((m) => m % 12).toSet(),
+          label: midis.map(DetectedPlayedEvent.midiToName).join(' '),
+        );
+
+    final repeatedTimeline = <ScoreBeatEvent>[
+      // Bar 1 (beats 0..3)
+      chordEv(0, {50, 57, 65}),
+      chordEv(1, {74}),
+      chordEv(2, {73}),
+      chordEv(3, {50, 57, 71}),
+      // Identical Bar 2 (beats 4..7)
+      chordEv(4, {50, 57, 65}),
+      chordEv(5, {74}),
+      chordEv(6, {73}),
+      chordEv(7, {50, 57, 71}),
+      // Distinct Bar 3 (beats 8..11)
+      chordEv(8, {45, 57, 64}),
+      chordEv(9, {68}),
+      chordEv(10, {69}),
+      chordEv(11, {76}),
+    ];
+
+    final follower = SequenceScoreFollower(repeatedTimeline, initialIndex: 0);
+    var t = DateTime(2026, 1, 1, 12, 0, 0);
+
+    // Match beat 0, then fumble with wrong notes and re-strike beat 0's D3 (50) — must stay on beat 0!
+    follower.processPlayedEvent(struck({50, 57}), nowOverride: t);
+    expect(follower.currentIndex, 0);
+    for (final fumble in [{46}, {54}, {55, 57}, {50}]) {
+      t = t.add(const Duration(milliseconds: 350));
+      follower.processPlayedEvent(
+        struck(fumble),
+        nowOverride: t,
+        limitRecoveryToVisible: true,
+        visibleBounds: (0, 11),
+      );
+      expect(follower.currentIndex, 0);
+    }
+
+    // Now pianist skips cleanly past bar 1 & bar 2 and plays distinct Bar 3 (beats 8, 9, 10, 11).
+    // Cursor should catch up cleanly and never ping-pong back.
+    for (final notes in [{45, 57, 64}, {68}, {69}, {76}]) {
+      t = t.add(const Duration(milliseconds: 400));
+      follower.processPlayedEvent(
+        struck(notes),
+        nowOverride: t,
+        limitRecoveryToVisible: true,
+        visibleBounds: (0, 11),
+      );
+    }
+    expect(follower.currentIndex, 11);
+  });
+
+  test('SequenceScoreFollower tracks sub-C2 bass harmonics and holds on post-pause +2 fumble notes', () {
+    ScoreBeatEvent beat(int idx, Set<int> midis) => ScoreBeatEvent(
+          index: idx,
+          segmentIndex: 0,
+          pageIndex: 0,
+          segmentFracX: idx / 10.0,
+          nativeX: idx * 25.0,
+          midiNotes: midis,
+          pitchClasses: midis.map((m) => m % 12).toSet(),
+          chromaTemplate: Float64List(12),
+        );
+
+    DetectedPlayedEvent struck(Set<int> midis) => DetectedPlayedEvent(
+          midiNotes: midis,
+          newMidiNotes: midis,
+          pitchClasses: midis.map((m) => m % 12).toSet(),
+          label: midis.map(DetectedPlayedEvent.midiToName).join(' '),
+        );
+
+    // 1. Sub-C2 bass passage (e.g. Grieg / Satie): B1(35) -> F#1(30) -> A1(33) -> B0(23)
+    //    observed via their 2nd/4th harmonics (47, 42, 45, 47) above MidiNoteDetector.minMidi (36).
+    final bassTimeline = [
+      beat(0, {54, 66}),
+      beat(1, {23, 35}), // B0 + B1 -> 2nd harmonic 47
+      beat(2, {30}),     // F#1 -> 2nd harmonic 42
+      beat(3, {33}),     // A1 -> 2nd harmonic 45
+      beat(4, {26}),     // D1 -> 4th harmonic 50
+    ];
+    final bassFollower = SequenceScoreFollower(bassTimeline, initialIndex: 0);
+    var t = DateTime(2026, 1, 1, 12, 0, 0);
+    for (final obs in [{54, 66}, {47}, {42}, {45}, {50}]) {
+      t = t.add(const Duration(milliseconds: 400));
+      bassFollower.processPlayedEvent(struck(obs), nowOverride: t);
+    }
+    expect(bassFollower.currentIndex, 4);
+
+    // 2. Post-pause single fumble note accidentally matching cur + 2 must NOT skip ahead.
+    final fumbleTimeline = [
+      beat(0, {60, 64, 67}),
+      beat(1, {52, 59, 64, 68, 76}),
+      beat(2, {69}), // single pitch A4 two beats ahead of beat 0
+      beat(3, {71}),
+    ];
+    final fumbleFollower = SequenceScoreFollower(fumbleTimeline, initialIndex: 0);
+    var t2 = DateTime(2026, 1, 1, 12, 0, 0);
+    fumbleFollower.processPlayedEvent(struck({60, 64, 67}), nowOverride: t2);
+    expect(fumbleFollower.currentIndex, 0);
+
+    // User pauses 1.4 seconds while reading beat 1, then hits wrong note 69 (which happens to be beat 2).
+    t2 = t2.add(const Duration(milliseconds: 1400));
+    fumbleFollower.processPlayedEvent(struck({69}), nowOverride: t2);
+    expect(fumbleFollower.currentIndex, 0);
+
+    // 3. Repeated theme off-screen: when limitRecoveryToVisible is true, earlier off-screen
+    //    belief paths must be pruned so they can NEVER teleport the cursor back to an earlier page.
+    final theme = [60, 64, 67, 72, 71, 67, 64, 62];
+    final repeatedScore = <ScoreBeatEvent>[
+      for (var i = 0; i < 8; i++) beat(i, {theme[i]}),
+      for (var i = 8; i < 38; i++) beat(i, {48 + (i % 7)}),
+      for (var i = 38; i < 46; i++) beat(i, {theme[i - 38]}),
+    ];
+    final visFollower = SequenceScoreFollower(repeatedScore, initialIndex: 0);
+    var t3 = DateTime(2026, 1, 1, 12, 0, 0);
+    // Play through opening theme (0..7) so beats 0..7 had strong belief, then sync to later section (38).
+    for (var i = 0; i < 8; i++) {
+      t3 = t3.add(const Duration(milliseconds: 300));
+      visFollower.processPlayedEvent(
+        struck({theme[i]}),
+        nowOverride: t3,
+        limitRecoveryToVisible: true,
+        visibleBounds: (0, 20),
+      );
+    }
+    // Advance manually or play to beat 38; play the repeating theme with visibleBounds (30, 45).
+    for (var i = 8; i < 38; i++) {
+      t3 = t3.add(const Duration(milliseconds: 250));
+      visFollower.processPlayedEvent(
+        struck({48 + (i % 7)}),
+        nowOverride: t3,
+        limitRecoveryToVisible: true,
+        visibleBounds: (math.max(0, visFollower.currentIndex - 10), math.min(45, visFollower.currentIndex + 15)),
+      );
+    }
+    expect(visFollower.currentIndex, greaterThanOrEqualTo(35));
+    // Replaying the theme on page 2 must stay inside visibleBounds and NEVER jump back to beats 0..7!
+    for (var i = 0; i < 8; i++) {
+      t3 = t3.add(const Duration(milliseconds: 300));
+      visFollower.processPlayedEvent(
+        struck({theme[i]}),
+        nowOverride: t3,
+        limitRecoveryToVisible: true,
+        visibleBounds: (30, 45),
+      );
+      expect(visFollower.currentIndex, greaterThanOrEqualTo(30));
+    }
   });
 }

@@ -2,11 +2,13 @@ import 'package:material_ui/material_ui.dart';
 
 import 'screens/library_screen.dart';
 import 'services/settings_service.dart';
+import 'services/starter_scores_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final settings = AppSettings();
   await settings.load();
+  await StarterScoresService.ensureInstalled(settings);
   runApp(CheatMusicApp(settings: settings));
 }
 

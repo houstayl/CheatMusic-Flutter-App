@@ -87,6 +87,49 @@ class ScoreBeatEvent {
   });
 }
 
+/// One barline-bounded measure along the horizontal stave strip, used for
+/// even-paced barline-to-barline audio-to-score alignment and scrolling.
+class ScoreMeasure {
+  final int index;
+  final int segmentIndex;
+  final int pageIndex;
+
+  /// Normalized `[0..1]` start and end X positions within its [StaveStripSegment].
+  final double startFracX;
+  final double endFracX;
+
+  /// Native page X coordinates of the measure's start and end bounds.
+  final double startNativeX;
+  final double endNativeX;
+
+  /// Inclusive `[firstEventIndex, lastEventIndex]` range in the score's [ScoreBeatEvent] timeline.
+  final int firstEventIndex;
+  final int lastEventIndex;
+
+  /// Number of labeled notes inside this measure.
+  final int noteCount;
+
+  /// Sub-measure L2-normalized 12-bin chroma templates dividing `[startNativeX, endNativeX]`
+  /// into equal horizontal slices.
+  final List<Float64List> slotChromas;
+
+  const ScoreMeasure({
+    required this.index,
+    required this.segmentIndex,
+    required this.pageIndex,
+    required this.startFracX,
+    required this.endFracX,
+    required this.startNativeX,
+    required this.endNativeX,
+    required this.firstEventIndex,
+    required this.lastEventIndex,
+    required this.noteCount,
+    required this.slotChromas,
+  });
+
+  double get nativeWidth => math.max(1.0, endNativeX - startNativeX);
+}
+
 enum _StaffClefKind { treble, bass, alto, tenor }
 
 class _FiveLineStaff {
@@ -520,6 +563,197 @@ class StaveStripFraming {
     }
 
     return events;
+  }
+
+  /// Extract ordered barline-bounded [ScoreMeasure]s across [segments] with sub-measure
+  /// chroma profiles for steady, even-paced barline-to-barline audio-to-score alignment.
+  static List<ScoreMeasure> buildScoreMeasures(
+    CmusicDocument doc,
+    List<StaveStripSegment> segments,
+    List<ScoreBeatEvent> timeline, {
+    int slotsPerMeasure = 4,
+  }) {
+    if (segments.isEmpty) return const [];
+    final slots = math.max(1, slotsPerMeasure);
+
+    final segsByPage = <int, List<StaveStripSegment>>{};
+    for (final seg in segments) {
+      segsByPage.putIfAbsent(seg.pageIndex, () => []).add(seg);
+    }
+
+    final eventsBySeg = <int, List<ScoreBeatEvent>>{};
+    for (final ev in timeline) {
+      eventsBySeg.putIfAbsent(ev.segmentIndex, () => []).add(ev);
+    }
+
+    final measures = <ScoreMeasure>[];
+    for (final seg in segments) {
+      if (seg.pageIndex < 0 || seg.pageIndex >= doc.pages.length) continue;
+      final page = doc.pages[seg.pageIndex];
+      final pageSegs = segsByPage[seg.pageIndex]!;
+
+      // Collect labeled notes belonging to this stave segment.
+      final segNotes = <(CmusicNote note, int pc)>[];
+      for (final note in page.notes ?? const <CmusicNote>[]) {
+        final pc = pitchClassForNote(note.letter, note.accidental);
+        if (pc == null) continue;
+        StaveStripSegment closest = pageSegs.first;
+        double bestDist = double.infinity;
+        for (final candidate in pageSegs) {
+          final midY = (candidate.coreTopY + candidate.coreBottomY) / 2.0;
+          final d = (note.center.y - midY).abs();
+          if (d < bestDist) {
+            bestDist = d;
+            closest = candidate;
+          }
+        }
+        if (closest.globalIndex == seg.globalIndex) {
+          segNotes.add((note, pc));
+        }
+      }
+      if (segNotes.isEmpty) continue;
+      segNotes.sort((a, b) => a.$1.center.x.compareTo(b.$1.center.x));
+
+      // Collect barlines belonging to this stave segment and merge double barlines.
+      final rawBars = <double>[];
+      for (final bar in page.barlines ?? const <CmusicFeature>[]) {
+        StaveStripSegment closest = pageSegs.first;
+        double bestDist = double.infinity;
+        for (final candidate in pageSegs) {
+          final midY = (candidate.coreTopY + candidate.coreBottomY) / 2.0;
+          final d = (bar.center.y - midY).abs();
+          if (d < bestDist) {
+            bestDist = d;
+            closest = candidate;
+          }
+        }
+        if (closest.globalIndex == seg.globalIndex) {
+          rawBars.add(bar.center.x);
+        }
+      }
+      rawBars.sort();
+      final cleanBars = <double>[];
+      for (final bx in rawBars) {
+        if (cleanBars.isEmpty || (bx - cleanBars.last) > 30.0) {
+          cleanBars.add(bx);
+        }
+      }
+
+      // Build measure edges, handling staves that omit an opening or closing barline.
+      final edges = <double>[];
+      if (cleanBars.isEmpty || segNotes.first.$1.center.x < cleanBars.first - 15.0) {
+        edges.add(math.max(seg.leftX, segNotes.first.$1.center.x - 15.0));
+      }
+      edges.addAll(cleanBars);
+      if (cleanBars.isEmpty || segNotes.last.$1.center.x > cleanBars.last + 15.0) {
+        edges.add(math.min(seg.rightX, segNotes.last.$1.center.x + 15.0));
+      }
+      if (edges.length < 2) continue;
+
+      final segEvents = eventsBySeg[seg.globalIndex] ?? const <ScoreBeatEvent>[];
+      final lastEdgeIdx = edges.length - 2;
+
+      for (var i = 0; i <= lastEdgeIdx; i++) {
+        final lx = edges[i];
+        final rx = edges[i + 1];
+        final isLast = i == lastEdgeIdx;
+
+        final mNotes = segNotes.where((e) {
+          final nx = e.$1.center.x;
+          return nx >= lx && (isLast ? nx <= rx : nx < rx);
+        }).toList();
+        if (mNotes.isEmpty) continue;
+
+        // Trim leading clef/key-signature space on the first measure of a stave row so
+        // beat 1 begins at the first note instead of sweeping over the clef.
+        double startX = lx;
+        if (i == 0 && (mNotes.first.$1.center.x - lx) > 45.0) {
+          startX = math.max(lx, mNotes.first.$1.center.x - 15.0);
+        }
+        final endX = math.max(startX + 1.0, rx);
+        final width = endX - startX;
+
+        final slotList = <Float64List>[];
+        Float64List? prev;
+        for (var b = 0; b < slots; b++) {
+          final v = Float64List(12);
+          final lo = startX + width * b / slots;
+          final hi = startX + width * (b + 1) / slots;
+          double sum = 0.0;
+          for (final (n, pc) in mNotes) {
+            final nx = n.center.x;
+            if ((b == 0 && nx < hi) ||
+                (b == slots - 1 && nx >= lo) ||
+                (nx >= lo && nx < hi)) {
+              v[pc] += 1.0;
+              sum += 1.0;
+            }
+          }
+          if (sum == 0.0 && prev != null) {
+            for (var p = 0; p < 12; p++) {
+              v[p] = prev[p] * 0.7;
+            }
+          }
+          double normSq = 0.0;
+          for (var p = 0; p < 12; p++) {
+            normSq += v[p] * v[p];
+          }
+          if (normSq > 1e-9) {
+            final invNorm = 1.0 / math.sqrt(normSq);
+            for (var p = 0; p < 12; p++) {
+              v[p] *= invNorm;
+            }
+            prev = v;
+          }
+          slotList.add(v);
+        }
+
+        int firstEv = -1;
+        int lastEv = -1;
+        for (final ev in segEvents) {
+          if (ev.nativeX >= lx && (isLast ? ev.nativeX <= rx : ev.nativeX < rx)) {
+            if (firstEv < 0) firstEv = ev.index;
+            lastEv = ev.index;
+          }
+        }
+        if (firstEv < 0 && segEvents.isNotEmpty) {
+          // Fallback to closest event on this segment if clustering shifted an event's meanX slightly.
+          int bestIdx = segEvents.first.index;
+          double bestD = double.infinity;
+          final midX = (startX + endX) / 2.0;
+          for (final ev in segEvents) {
+            final d = (ev.nativeX - midX).abs();
+            if (d < bestD) {
+              bestD = d;
+              bestIdx = ev.index;
+            }
+          }
+          firstEv = bestIdx;
+          lastEv = bestIdx;
+        }
+
+        final startFrac = ((startX - seg.leftX) / seg.cropWidth).clamp(0.0, 1.0);
+        final endFrac = ((endX - seg.leftX) / seg.cropWidth).clamp(startFrac, 1.0);
+
+        measures.add(
+          ScoreMeasure(
+            index: measures.length,
+            segmentIndex: seg.globalIndex,
+            pageIndex: seg.pageIndex,
+            startFracX: startFrac,
+            endFracX: endFrac,
+            startNativeX: startX,
+            endNativeX: endX,
+            firstEventIndex: firstEv,
+            lastEventIndex: lastEv,
+            noteCount: mNotes.length,
+            slotChromas: slotList,
+          ),
+        );
+      }
+    }
+
+    return measures;
   }
 
   /// Group a page's `staffLines` into individual 5-line staffs and attach `trebleClefs`

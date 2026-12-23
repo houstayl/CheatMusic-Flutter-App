@@ -31,7 +31,9 @@ class HorizontalStaveStripViewport extends StatefulWidget {
   final List<StaveStripSegment> segments;
   final List<ScoreBeatEvent> timeline;
   final int? activeEventIndex;
+  final StripPosition? playheadPosition;
   final bool showPlayedNoteBoxes;
+  final bool showPlayheadCursor;
   final Set<int> matchedEventIndices;
   final Set<int> skippedEventIndices;
   final PracticeSection? activeSection;
@@ -46,13 +48,16 @@ class HorizontalStaveStripViewport extends StatefulWidget {
   final ValueChanged<bool> onInteractionChanged;
   final void Function(int segmentIndex, int pageIndex) onPositionChanged;
   final ValueChanged<int> onManualScrollToEvent;
+  final StripPosition? initialPosition;
 
   const HorizontalStaveStripViewport({
     super.key,
     required this.segments,
     required this.timeline,
     required this.activeEventIndex,
+    this.playheadPosition,
     this.showPlayedNoteBoxes = false,
+    this.showPlayheadCursor = true,
     this.matchedEventIndices = const {},
     this.skippedEventIndices = const {},
     this.activeSection,
@@ -67,6 +72,7 @@ class HorizontalStaveStripViewport extends StatefulWidget {
     required this.onInteractionChanged,
     required this.onPositionChanged,
     required this.onManualScrollToEvent,
+    this.initialPosition,
   });
 
   @override
@@ -167,10 +173,11 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       return;
     }
 
+    final isFirstLayout = _segLefts.isEmpty;
     // Preserve current reading position (segment + horizontal fraction) across padding changes/rotations.
     int? anchorSeg;
     double anchorFracX = 0.0;
-    if (_segLefts.isNotEmpty && _layoutViewport.width > 0) {
+    if (!isFirstLayout && _layoutViewport.width > 0) {
       final probeDocX = (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
       int s = 0;
       for (var i = 0; i < _segLefts.length; i++) {
@@ -182,6 +189,9 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       }
       anchorSeg = s;
       anchorFracX = ((probeDocX - _segLefts[s]) / math.max(1.0, _segWidths[s])).clamp(0.0, 1.0);
+    } else if (isFirstLayout && widget.initialPosition != null) {
+      anchorSeg = widget.initialPosition!.segmentIndex;
+      anchorFracX = widget.initialPosition!.fracX.clamp(0.0, 1.0);
     }
 
     _layoutViewport = viewport;
@@ -230,9 +240,13 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
 
     final z = _camera.zoom;
     double nextScrollX = _camera.scrollX;
-    if (anchorSeg != null && anchorSeg < _segLefts.length) {
-      final newDocX = _segLefts[anchorSeg] + anchorFracX * _segWidths[anchorSeg];
-      nextScrollX = newDocX * z - viewport.width * _playheadViewportFrac;
+    if (anchorSeg != null) {
+      final safeSeg = anchorSeg.clamp(0, _segLefts.length - 1);
+      final newDocX = _segLefts[safeSeg] + anchorFracX * _segWidths[safeSeg];
+      nextScrollX = (isFirstLayout && anchorFracX <= 0.001)
+          ? newDocX * z
+          : newDocX * z - viewport.width * _playheadViewportFrac;
+      _reportedSegIndex = safeSeg;
     }
     _camera.update(
       zoom: z,
@@ -630,7 +644,9 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
                   segments: widget.segments,
                   timeline: widget.timeline,
                   activeEventIndex: widget.activeEventIndex,
+                  playheadPosition: widget.playheadPosition,
                   showPlayedNoteBoxes: widget.showPlayedNoteBoxes,
+                  showPlayheadCursor: widget.showPlayheadCursor,
                   matchedEventIndices: widget.matchedEventIndices,
                   skippedEventIndices: widget.skippedEventIndices,
                   activeSection: widget.activeSection,
@@ -657,7 +673,9 @@ class _HorizontalStaveStripPainter extends CustomPainter {
   final List<StaveStripSegment> segments;
   final List<ScoreBeatEvent> timeline;
   final int? activeEventIndex;
+  final StripPosition? playheadPosition;
   final bool showPlayedNoteBoxes;
+  final bool showPlayheadCursor;
   final Set<int> matchedEventIndices;
   final Set<int> skippedEventIndices;
   final PracticeSection? activeSection;
@@ -713,7 +731,9 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     required this.segments,
     required this.timeline,
     required this.activeEventIndex,
+    required this.playheadPosition,
     required this.showPlayedNoteBoxes,
+    required this.showPlayheadCursor,
     required this.matchedEventIndices,
     required this.skippedEventIndices,
     required this.activeSection,
@@ -894,16 +914,30 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     }
 
     // Draw minimal, unobtrusive current-position hairline + tiny top/bottom edge ticks.
-    final evIdx = activeEventIndex;
-    if (evIdx != null && evIdx >= 0 && evIdx < timeline.length) {
-      final ev = timeline[evIdx];
-      final sIdx = ev.segmentIndex;
-      if (sIdx >= 0 && sIdx < n) {
+    if (showPlayheadCursor) {
+      int? playheadSegIdx;
+      double? playheadFracX;
+      final pos = playheadPosition;
+      if (pos != null && pos.segmentIndex >= 0 && pos.segmentIndex < n) {
+        playheadSegIdx = pos.segmentIndex;
+        playheadFracX = pos.fracX.clamp(0.0, 1.0);
+      } else {
+        final evIdx = activeEventIndex;
+        if (evIdx != null && evIdx >= 0 && evIdx < timeline.length) {
+          final ev = timeline[evIdx];
+          if (ev.segmentIndex >= 0 && ev.segmentIndex < n) {
+            playheadSegIdx = ev.segmentIndex;
+            playheadFracX = ev.segmentFracX;
+          }
+        }
+      }
+      if (playheadSegIdx != null && playheadFracX != null) {
         final evScreenX =
-            (segLefts[sIdx] + ev.segmentFracX * segWidths[sIdx]) * zoom - scrollX;
+            (segLefts[playheadSegIdx] + playheadFracX * segWidths[playheadSegIdx]) * zoom -
+                scrollX;
         if (evScreenX >= -12 && evScreenX <= size.width + 12) {
-          final top = segTops[sIdx] * zoom - panY;
-          final bottom = top + segHeights[sIdx] * zoom;
+          final top = segTops[playheadSegIdx] * zoom - panY;
+          final bottom = top + segHeights[playheadSegIdx] * zoom;
           canvas.drawLine(
             Offset(evScreenX, top),
             Offset(evScreenX, bottom),
@@ -930,7 +964,9 @@ class _HorizontalStaveStripPainter extends CustomPainter {
   bool shouldRepaint(covariant _HorizontalStaveStripPainter oldDelegate) {
     return !identical(oldDelegate.segments, segments) ||
         oldDelegate.activeEventIndex != activeEventIndex ||
+        oldDelegate.playheadPosition != playheadPosition ||
         oldDelegate.showPlayedNoteBoxes != showPlayedNoteBoxes ||
+        oldDelegate.showPlayheadCursor != showPlayheadCursor ||
         oldDelegate.matchedEventIndices.length != matchedEventIndices.length ||
         oldDelegate.skippedEventIndices.length != skippedEventIndices.length ||
         oldDelegate.activeSection != activeSection ||

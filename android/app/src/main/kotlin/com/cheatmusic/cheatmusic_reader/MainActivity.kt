@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : FlutterActivity() {
     companion object {
         private const val MIC_PCM_CHANNEL = "com.cheatmusic.cheatmusic_reader/mic_pcm"
+        private const val MIDI_CHANNEL = "com.cheatmusic.cheatmusic_reader/midi"
+        private const val MIDI_EVENTS_CHANNEL = "com.cheatmusic.cheatmusic_reader/midi_events"
         private const val LINKS_CHANNEL = "com.cheatmusic.cheatmusic_reader/links"
         private const val AUDIO_SYNC_CHANNEL = "com.cheatmusic.cheatmusic_reader/audio_sync"
         private const val EXPORT_PROGRESS_CHANNEL = "com.cheatmusic.cheatmusic_reader/export_progress"
@@ -32,11 +34,13 @@ class MainActivity : FlutterActivity() {
     private var recordThread: Thread? = null
     private lateinit var audioScoreEngine: AudioScoreEngine
     private lateinit var videoExporter: ScrollingVideoExporter
+    private lateinit var midiInputBridge: MidiInputBridge
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         audioScoreEngine = AudioScoreEngine(this)
         videoExporter = ScrollingVideoExporter(this)
+        midiInputBridge = MidiInputBridge(this)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, AUDIO_SYNC_CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -68,6 +72,10 @@ class MainActivity : FlutterActivity() {
                         val posMs = call.argument<Int>("positionMs") ?: 0
                         result.success(audioScoreEngine.seekAudio(posMs))
                     }
+                    "setPlaybackSpeed" -> {
+                        val speed = (call.argument<Number>("speed"))?.toFloat() ?: 1.0f
+                        result.success(audioScoreEngine.setPlaybackSpeed(speed))
+                    }
                     "getAudioPosition" -> result.success(audioScoreEngine.getAudioPosition())
                     "stopAudio" -> {
                         audioScoreEngine.releasePlayer()
@@ -90,6 +98,24 @@ class MainActivity : FlutterActivity() {
                         val uri = call.argument<String>("uri") ?: ""
                         val title = call.argument<String>("title") ?: "CheatMusic Scrolling Score"
                         result.success(audioScoreEngine.shareVideo(uri, title))
+                    }
+                    "saveDiagnosticFile" -> {
+                        val sourcePath = call.argument<String>("sourcePath") ?: ""
+                        val fileName = call.argument<String>("fileName") ?: "mic_follow_report.zip"
+                        if (sourcePath.isBlank()) {
+                            result.error("INVALID_ARGS", "Missing sourcePath", null)
+                        } else {
+                            try {
+                                result.success(audioScoreEngine.saveDiagnosticFile(sourcePath, fileName))
+                            } catch (e: Exception) {
+                                result.error("SAVE_DIAG_ERROR", e.message, null)
+                            }
+                        }
+                    }
+                    "shareDiagnosticFile" -> {
+                        val uri = call.argument<String>("uri") ?: ""
+                        val title = call.argument<String>("title") ?: "CheatMusic Mic Follow Report"
+                        result.success(audioScoreEngine.shareDiagnosticFile(uri, title))
                     }
                     else -> result.notImplemented()
                 }
@@ -135,6 +161,25 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     stopMicStream()
+                }
+            })
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, MIDI_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "isSupported" -> result.success(midiInputBridge.isSupported())
+                    "listDevices" -> result.success(midiInputBridge.listInputDeviceNames())
+                    else -> result.notImplemented()
+                }
+            }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, MIDI_EVENTS_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    if (events == null) return
+                    midiInputBridge.startListening(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    midiInputBridge.stopListening()
                 }
             })
     }
@@ -254,6 +299,9 @@ class MainActivity : FlutterActivity() {
 
     override fun onDestroy() {
         stopMicStream()
+        if (::midiInputBridge.isInitialized) {
+            midiInputBridge.stopListening()
+        }
         if (::audioScoreEngine.isInitialized) {
             audioScoreEngine.releasePlayer()
         }

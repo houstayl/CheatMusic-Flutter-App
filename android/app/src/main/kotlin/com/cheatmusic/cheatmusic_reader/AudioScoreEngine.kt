@@ -1,5 +1,6 @@
 package com.cheatmusic.cheatmusic_reader
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -9,11 +10,15 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import io.flutter.plugin.common.MethodChannel
 import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -34,6 +39,7 @@ class AudioScoreEngine(private val context: Context) {
     private var mediaPlayer: MediaPlayer? = null
     private var audioCompleted: Boolean = false
     private var loadedDurationMs: Int = 0
+    private var playbackSpeed: Float = 1.0f
 
     fun decodeAudioToPcmFile(
         audioPath: String,
@@ -262,6 +268,13 @@ class AudioScoreEngine(private val context: Context) {
             p.seekTo(0)
             audioCompleted = false
         }
+        if (playbackSpeed != 1.0f) {
+            try {
+                val params = p.playbackParams
+                params.speed = playbackSpeed
+                p.playbackParams = params
+            } catch (_: Exception) {}
+        }
         if (!p.isPlaying) {
             p.start()
         }
@@ -282,6 +295,24 @@ class AudioScoreEngine(private val context: Context) {
         audioCompleted = false
         p.seekTo(clamped)
         return true
+    }
+
+    fun setPlaybackSpeed(speed: Float): Boolean {
+        val clamped = speed.coerceIn(0.5f, 3.0f)
+        playbackSpeed = clamped
+        val p = mediaPlayer ?: return true
+        return try {
+            val wasPlaying = p.isPlaying
+            val params = p.playbackParams
+            params.speed = clamped
+            p.playbackParams = params
+            if (!wasPlaying && p.isPlaying) {
+                p.pause()
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun getAudioPosition(): Map<String, Any> {
@@ -308,6 +339,7 @@ class AudioScoreEngine(private val context: Context) {
         mediaPlayer = null
         audioCompleted = false
         loadedDurationMs = 0
+        playbackSpeed = 1.0f
         if (p != null) {
             try { if (p.isPlaying) p.stop() } catch (_: Exception) {}
             try { p.release() } catch (_: Exception) {}
@@ -338,6 +370,78 @@ class AudioScoreEngine(private val context: Context) {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val chooser = Intent.createChooser(share, "Share Scrolling Score Video").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun saveDiagnosticFile(sourcePath: String, fileName: String): Map<String, String> {
+        val src = File(sourcePath)
+        if (!src.exists()) {
+            throw IllegalArgumentException("Diagnostic zip not found: $sourcePath")
+        }
+        val cleaned = fileName.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim()
+        val safeName = if (cleaned.endsWith(".zip", ignoreCase = true)) cleaned else "$cleaned.zip"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, "application/zip")
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/CheatMusic Diagnostics"
+                )
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create MediaStore Downloads entry.")
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(src).use { inp -> inp.copyTo(out) }
+            } ?: throw IllegalStateException("Could not write diagnostic zip to Downloads.")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            return mapOf(
+                "uri" to uri.toString(),
+                "displayPath" to "Downloads/CheatMusic Diagnostics/$safeName"
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "CheatMusic Diagnostics"
+            )
+            dir.mkdirs()
+            val outFile = File(dir, safeName)
+            FileInputStream(src).use { inp ->
+                FileOutputStream(outFile).use { out -> inp.copyTo(out) }
+            }
+            return mapOf(
+                "uri" to Uri.fromFile(outFile).toString(),
+                "displayPath" to outFile.absolutePath
+            )
+        }
+    }
+
+    fun shareDiagnosticFile(uriString: String, title: String): Boolean {
+        return try {
+            val uri = Uri.parse(uriString)
+            val share = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zip"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                putExtra(
+                    Intent.EXTRA_TEXT,
+                    "CheatMusic Mic Follow diagnostic bundle (audio.wav + session.json + summary.txt)."
+                )
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(share, "Upload / Share Mic Follow Report").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)

@@ -69,7 +69,7 @@ class DisplaySettingsSheet extends StatelessWidget {
                     value: settings.horizontalStaveStrip,
                     onChanged: settings.setHorizontalStaveStrip,
                   ),
-                  if (settings.horizontalStaveStrip) ...[
+                  if (settings.horizontalStaveStrip)
                     Padding(
                       padding: const EdgeInsets.only(top: 4, bottom: 8),
                       child: Column(
@@ -111,14 +111,26 @@ class DisplaySettingsSheet extends StatelessWidget {
                         ],
                       ),
                     ),
+                  if (settings.horizontalStaveStrip ||
+                      (settings.continuousScroll &&
+                          MediaQuery.sizeOf(context).width > MediaQuery.sizeOf(context).height)) ...[
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Box Played Notes'),
                       subtitle: const Text(
-                        'Draw boxes around notes already played during Mic Follow (green = matched, amber = skipped)',
+                        'Draw boxes around notes already played during Mic Follow & Audio Sync',
                       ),
                       value: settings.showPlayedNoteBoxes,
                       onChanged: settings.setShowPlayedNoteBoxes,
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Show Playhead Cursor'),
+                      subtitle: const Text(
+                        'Show the vertical cyan cursor line tracking your current position',
+                      ),
+                      value: settings.showPlayheadCursor,
+                      onChanged: settings.setShowPlayheadCursor,
                     ),
                     CheckboxListTile(
                       contentPadding: EdgeInsets.zero,

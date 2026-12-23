@@ -3,9 +3,6 @@ import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
-import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -14,7 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import '../models/cmusic_models.dart';
 import '../models/color_schemes.dart';
 import '../models/practice_section.dart';
-import '../rendering/barline_framing.dart';
+import '../models/reader_mode.dart';
 import '../rendering/sheet_painter.dart';
 import '../rendering/stave_focus_framing.dart';
 import '../rendering/stave_strip_framing.dart';
@@ -24,17 +21,20 @@ import '../services/library_service.dart';
 import '../services/music_follow_service.dart';
 import '../services/settings_service.dart';
 import '../services/undo_manager.dart';
-import '../services/voice_command_service.dart';
 import '../widgets/add_mode_bar.dart';
+import '../widgets/continuous_sheet_viewport.dart';
 import '../widgets/display_settings_sheet.dart';
 import '../widgets/edit_inspector.dart';
+import '../widgets/horizontal_sheet_page.dart';
 import '../widgets/horizontal_stave_strip_viewport.dart';
+import '../widgets/mic_follow_diagnostic_sheet.dart';
 import '../widgets/practice_section_sheet.dart';
+import '../widgets/reader_overlay_bars.dart';
 import '../widgets/score_switcher_sheet.dart';
 import '../widgets/video_export_dialog.dart';
 import 'pdf_reader_screen.dart';
 
-enum ReaderMode { view, edit, add }
+export '../models/reader_mode.dart';
 
 /// Full-featured `.cmusic` sheet music reader & editor:
 /// - View Mode: 120 FPS pre-baked GPU vertical scroll, focal-point pinch-zoom, Auto-Center, Full-Screen.
@@ -78,16 +78,19 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   int _currentStripIndex = 0;
   double _lastStripPadding = 0.35;
   bool _lastHorizontalStripEnabled = false;
+  bool _lastContinuousScrollEnabled = true;
+  (int pageIndex, double nativeY)? _pendingVerticalAnchor;
+  StripPosition? _pendingHorizontalPosition;
+  StripPosition? _lastHorizontalPosition;
   PracticeSection? _activePracticeSection;
   int _sectionLoopCount = 0;
   bool _pickingSectionStart = false;
   bool _pickingSectionEnd = false;
   StripPosition? _draftSectionStart;
-  late final VoiceCommandService _voiceService;
+  bool _stripControlsExpanded = false;
   late final MusicFollowService _musicFollowService;
   late final AudioSyncService _audioSyncService;
-  String? _voiceBannerText;
-  Timer? _voiceBannerTimer;
+  String? _lastShownMusicFollowError;
   bool _lastStaveFocusEnabled = false;
   List<String> _siblingPaths = const [];
 
@@ -101,7 +104,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   String _addAccidentalType = 'sharp';
 
   late final PageController _pageController;
-  final GlobalKey<_ContinuousSheetViewportState> _verticalViewportKey = GlobalKey();
+  final GlobalKey<ContinuousSheetViewportState> _verticalViewportKey = GlobalKey();
   final GlobalKey<HorizontalStaveStripViewportState> _stripViewportKey = GlobalKey();
   final FocusNode _keyboardFocusNode = FocusNode();
 
@@ -126,13 +129,14 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     _lastStaveFocusEnabled = widget.settings.staveFocusMode;
     _lastStripPadding = widget.settings.staveVerticalPadding;
     _lastHorizontalStripEnabled = widget.settings.horizontalStaveStrip;
-    _voiceService = VoiceCommandService(onCommand: _handleVoiceCommand)
-      ..addListener(_onVoiceServiceChanged);
+    _lastContinuousScrollEnabled = widget.settings.continuousScroll;
     _musicFollowService = MusicFollowService(
       onEventTracked: _handleMusicEventTracked,
       onLoopWrapped: _handleMusicLoopWrapped,
       limitRecoveryToVisibleProvider: () => widget.settings.limitRecoveryToScreen,
-      visibleBoundsProvider: () => _stripViewportKey.currentState?.getVisibleEventBounds(),
+      visibleBoundsProvider: () => widget.settings.horizontalStaveStrip
+          ? _stripViewportKey.currentState?.getVisibleEventBounds()
+          : _verticalViewportKey.currentState?.getVisibleEventBounds(),
     )..addListener(_onMusicFollowChanged);
     _audioSyncService = AudioSyncService(
       onScrollFrame: _handleAudioScrollFrame,
@@ -170,13 +174,10 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   @override
   void dispose() {
     widget.settings.removeListener(_onSettingsChanged);
-    _voiceService.removeListener(_onVoiceServiceChanged);
-    _voiceService.dispose();
     _musicFollowService.removeListener(_onMusicFollowChanged);
     _musicFollowService.dispose();
     _audioSyncService.removeListener(_onAudioSyncChanged);
     _audioSyncService.dispose();
-    _voiceBannerTimer?.cancel();
     _restoreSystemUi();
     _pageController.dispose();
     _keyboardFocusNode.dispose();
@@ -198,15 +199,24 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     return '${scheme.id}:${parts.join(",")}';
   }
 
-  void _onVoiceServiceChanged() {
-    if (mounted) setState(() {});
-  }
-
   void _onMusicFollowChanged() {
-    if (mounted) {
-      setState(() {});
-      _imageVersion.value++;
+    if (!mounted) return;
+    if (_musicFollowService.state == MusicFollowState.error &&
+        _musicFollowService.statusMessage.isNotEmpty &&
+        _musicFollowService.statusMessage != _lastShownMusicFollowError) {
+      _lastShownMusicFollowError = _musicFollowService.statusMessage;
+      ScaffoldMessenger.of(context).clearSnackBars();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(_musicFollowService.statusMessage),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    } else if (_musicFollowService.state != MusicFollowState.error) {
+      _lastShownMusicFollowError = null;
     }
+    setState(() {});
+    _imageVersion.value++;
   }
 
   void _onAudioSyncChanged() {
@@ -218,6 +228,25 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
 
   void _handleAudioScrollFrame(double fractionalEventIndex, int discreteEventIndex) {
     if (!mounted || !widget.settings.horizontalStaveStrip) return;
+    final smoothPos = _audioSyncService.currentPlayheadPosition;
+    if (smoothPos != null) {
+      _stripViewportKey.currentState?.scrollToPosition(smoothPos, animate: false);
+      final segIdx =
+          smoothPos.segmentIndex.clamp(0, math.max(0, _stripSegments.length - 1)).toInt();
+      if (_stripSegments.isNotEmpty) {
+        final pageIdx = _stripSegments[segIdx].pageIndex;
+        if (segIdx != _currentStripIndex || pageIdx != _currentPage) {
+          setState(() {
+            _currentStripIndex = segIdx;
+            _currentPage = pageIdx;
+          });
+          _preloadAround(pageIdx, bakeNow: true);
+        }
+      }
+      _imageVersion.value++;
+      return;
+    }
+
     _stripViewportKey.currentState?.scrollToFractionalEvent(fractionalEventIndex);
     if (discreteEventIndex >= 0 && discreteEventIndex < _scoreTimeline.length) {
       final ev = _scoreTimeline[discreteEventIndex];
@@ -265,6 +294,37 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     }
   }
 
+  bool _isLandscape(BuildContext context) {
+    final size = MediaQuery.sizeOf(context);
+    return size.width > size.height;
+  }
+
+  bool _isLandscapeVerticalScroll(BuildContext context) {
+    return !widget.settings.horizontalStaveStrip &&
+        widget.settings.continuousScroll &&
+        _mode == ReaderMode.view &&
+        _isLandscape(context);
+  }
+
+  int _closestStripSegmentForVerticalPoint(int pageIndex, double nativeY) {
+    if (_stripSegments.isEmpty) return 0;
+    int bestOnPage = -1;
+    double bestDist = double.infinity;
+    for (var i = 0; i < _stripSegments.length; i++) {
+      final seg = _stripSegments[i];
+      if (seg.pageIndex != pageIndex) continue;
+      final centerY = (seg.coreTopY + seg.coreBottomY) * 0.5;
+      final d = (centerY - nativeY).abs();
+      if (d < bestDist) {
+        bestDist = d;
+        bestOnPage = i;
+      }
+    }
+    if (bestOnPage >= 0) return bestOnPage;
+    final firstAtOrAfter = _stripSegments.indexWhere((s) => s.pageIndex >= pageIndex);
+    return firstAtOrAfter >= 0 ? firstAtOrAfter : _stripSegments.length - 1;
+  }
+
   void _onSettingsChanged() {
     final newSig = _computeSchemeSignature();
     if (newSig != _bakedSchemeSignature) {
@@ -290,20 +350,94 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     final stripNow = widget.settings.horizontalStaveStrip;
     if (stripNow != _lastHorizontalStripEnabled) {
       _lastHorizontalStripEnabled = stripNow;
-      if (!stripNow && _musicFollowService.isActive) {
-        unawaited(_musicFollowService.stop());
+      if (!stripNow) {
+        // Horizontal -> Vertical: capture exact stave & position before unmounting strip!
+        final activeEv = _musicFollowService.isActive ? _musicFollowService.currentEvent : null;
+        final pos = activeEv != null
+            ? StripPosition(segmentIndex: activeEv.segmentIndex, fracX: activeEv.segmentFracX)
+            : (_stripViewportKey.currentState?.getCurrentPlayheadPosition() ??
+                StripPosition(segmentIndex: _currentStripIndex, fracX: 0.0));
+        _lastHorizontalPosition = pos;
+        if (_stripSegments.isNotEmpty) {
+          final safeSegIdx = pos.segmentIndex.clamp(0, _stripSegments.length - 1);
+          final seg = _stripSegments[safeSegIdx];
+          final nativeY = (seg.coreTopY + seg.coreBottomY) * 0.5;
+          _currentStripIndex = safeSegIdx;
+          _currentPage = seg.pageIndex;
+          _pendingVerticalAnchor = (seg.pageIndex, nativeY);
+          if (_staveAreas.isNotEmpty) {
+            _currentStaveIndex =
+                StaveFocusFraming.findClosestIndex(_staveAreas, seg.pageIndex, nativeY);
+          }
+          _preloadAround(seg.pageIndex, bakeNow: true);
+          if (!widget.settings.continuousScroll) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted || !_pageController.hasClients) return;
+              final spread = _isTwoPageSpread(context);
+              final targetSlot = spread ? seg.pageIndex ~/ 2 : seg.pageIndex;
+              _pageController.jumpToPage(targetSlot);
+            });
+          }
+        }
+        // Keep Mic Follow running seamlessly if switching into landscape vertical continuous scroll.
+        final allowVerticalFollow =
+            mounted && widget.settings.continuousScroll && _isLandscape(context);
+        if (_musicFollowService.isActive && !allowVerticalFollow) {
+          unawaited(_musicFollowService.stop());
+        }
+        if (_pickingSectionStart || _pickingSectionEnd) {
+          _pickingSectionStart = false;
+          _pickingSectionEnd = false;
+          _draftSectionStart = null;
+        }
+      } else if (_stripSegments.isNotEmpty) {
+        // Vertical -> Horizontal: preserve exact stave (and mid-stave X if unchanged)!
+        final activeEv = _musicFollowService.isActive ? _musicFollowService.currentEvent : null;
+        StripPosition targetPos;
+        if (activeEv != null) {
+          targetPos = StripPosition(
+            segmentIndex: activeEv.segmentIndex.clamp(0, _stripSegments.length - 1),
+            fracX: activeEv.segmentFracX,
+          );
+        } else {
+          final vertAnchor =
+              _verticalViewportKey.currentState?.getCurrentVerticalAnchor(viewportFracY: 0.40);
+          final bestSeg = vertAnchor != null
+              ? _closestStripSegmentForVerticalPoint(vertAnchor.$1, vertAnchor.$2)
+              : () {
+                  final idx = _stripSegments.indexWhere((s) => s.pageIndex >= _currentPage);
+                  return idx >= 0 ? idx : 0;
+                }();
+          if (_lastHorizontalPosition != null && _lastHorizontalPosition!.segmentIndex == bestSeg) {
+            targetPos = _lastHorizontalPosition!;
+          } else {
+            targetPos = StripPosition(segmentIndex: bestSeg, fracX: 0.0);
+          }
+        }
+        _currentStripIndex = targetPos.segmentIndex;
+        _currentPage = _stripSegments[targetPos.segmentIndex].pageIndex;
+        _pendingHorizontalPosition = targetPos;
+        _preloadAround(_currentPage, bakeNow: true);
       }
-      if (!stripNow && (_pickingSectionStart || _pickingSectionEnd)) {
-        _pickingSectionStart = false;
-        _pickingSectionEnd = false;
-        _draftSectionStart = null;
-      } else if (stripNow && _stripSegments.isNotEmpty) {
-        final targetSeg = _stripSegments.indexWhere((s) => s.pageIndex >= _currentPage);
-        final idx = targetSeg >= 0 ? targetSeg : 0;
-        _currentStripIndex = idx;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) _stripViewportKey.currentState?.jumpToSegment(idx, animate: false);
-        });
+    }
+
+    final contNow = widget.settings.continuousScroll;
+    if (contNow != _lastContinuousScrollEnabled) {
+      _lastContinuousScrollEnabled = contNow;
+      if (!widget.settings.horizontalStaveStrip) {
+        if (contNow) {
+          _pendingVerticalAnchor = (_currentPage, 0.0);
+        } else {
+          if (_musicFollowService.isActive) {
+            unawaited(_musicFollowService.stop());
+          }
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !_pageController.hasClients) return;
+            final spread = _isTwoPageSpread(context);
+            final targetSlot = spread ? _currentPage ~/ 2 : _currentPage;
+            _pageController.jumpToPage(targetSlot);
+          });
+        }
       }
     }
 
@@ -966,24 +1100,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     _focusStaveIndex(_currentStaveIndex + delta, animate: true);
   }
 
-  void _handleVoiceCommand(VoiceCommand cmd) {
-    if (!mounted) return;
-    final isNext = cmd == VoiceCommand.next;
-    _voiceBannerTimer?.cancel();
-    setState(() => _voiceBannerText = isNext ? 'Next →' : '← Back');
-    _voiceBannerTimer = Timer(const Duration(milliseconds: 900), () {
-      if (mounted) setState(() => _voiceBannerText = null);
-    });
-
-    if (widget.settings.horizontalStaveStrip && _stripSegments.isNotEmpty) {
-      _stepStripSegment(isNext ? 1 : -1);
-    } else if (widget.settings.staveFocusMode && _staveAreas.isNotEmpty) {
-      _stepStave(isNext ? 1 : -1);
-    } else {
-      _stepPage(isNext ? 1 : -1);
-    }
-  }
-
   void _jumpToStripSegment(int index, {bool animate = true}) {
     if (_stripSegments.isEmpty) return;
     final clamped = index.clamp(0, _stripSegments.length - 1);
@@ -1197,7 +1313,11 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   }
 
   void _handleMusicEventTracked(ScoreBeatEvent event) {
-    if (!mounted || !widget.settings.horizontalStaveStrip) return;
+    if (!mounted) return;
+    final inStrip = widget.settings.horizontalStaveStrip;
+    final inVertical = !inStrip && widget.settings.continuousScroll;
+    if (!inStrip && !inVertical) return;
+
     if (event.segmentIndex != _currentStripIndex || event.pageIndex != _currentPage) {
       setState(() {
         _currentStripIndex = event.segmentIndex.clamp(0, math.max(0, _stripSegments.length - 1));
@@ -1205,11 +1325,29 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       });
       _preloadAround(event.pageIndex, bakeNow: true);
     }
-    _stripViewportKey.currentState?.scrollToEvent(event, animate: true);
+    if (inStrip) {
+      _stripViewportKey.currentState?.scrollToEvent(event, animate: true);
+    } else {
+      _verticalViewportKey.currentState?.scrollToEvent(event, _stripSegments, animate: true);
+    }
     _imageVersion.value++;
   }
 
+  int _findStartEventIndexForCurrentViewport() {
+    if (_musicFollowService.isActive) {
+      return _musicFollowService.currentEventIndex;
+    }
+    if (widget.settings.horizontalStaveStrip) {
+      return _stripViewportKey.currentState?.findClosestEventAtPlayhead() ?? 0;
+    }
+    return _verticalViewportKey.currentState?.findClosestEventAtViewport() ?? 0;
+  }
+
   Future<void> _toggleMusicFollow() async {
+    if (_musicFollowService.isRecording) {
+      await _toggleSightReadRecording();
+      return;
+    }
     if (_musicFollowService.isActive) {
       await _musicFollowService.stop();
       return;
@@ -1236,18 +1374,16 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       }
       return;
     }
-    // Stop Vosk voice commands or audio playback if running so they don't compete.
-    if (_voiceService.isActive) {
-      await _voiceService.stop();
-    }
     if (_audioSyncService.isPlaying) {
       await _audioSyncService.pause();
     }
-    if (!widget.settings.horizontalStaveStrip) {
+    if (!mounted) return;
+    final stayInVerticalLandscape = _isLandscapeVerticalScroll(context);
+    if (!widget.settings.horizontalStaveStrip && !stayInVerticalLandscape) {
       await widget.settings.setHorizontalStaveStrip(true);
     }
     final loopBounds = _resolveActiveLoopBounds();
-    var startIdx = _stripViewportKey.currentState?.findClosestEventAtPlayhead() ?? 0;
+    var startIdx = _findStartEventIndexForCurrentViewport();
     if (loopBounds != null && (startIdx < loopBounds.$1 || startIdx > loopBounds.$2)) {
       startIdx = loopBounds.$1;
     }
@@ -1258,7 +1394,217 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       loopEndIndex: loopBounds?.$2,
     );
     if (mounted && _musicFollowService.isActive && startIdx < _scoreTimeline.length) {
-      _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+      if (widget.settings.horizontalStaveStrip) {
+        _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+      } else {
+        _verticalViewportKey.currentState?.scrollToEvent(
+          _scoreTimeline[startIdx],
+          _stripSegments,
+          animate: true,
+          forceCenter: true,
+        );
+      }
+    }
+  }
+
+  Future<void> _toggleMidiFollow() async {
+    if (_musicFollowService.isRecording) {
+      await _toggleSightReadRecording();
+      return;
+    }
+    if (_musicFollowService.isMidiActive) {
+      await _musicFollowService.stop();
+      return;
+    }
+    if (!MusicFollowService.isSupportedPlatform) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('USB & Bluetooth MIDI keyboard follow is available on Android.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+    if (_scoreTimeline.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No labeled notes found in this score to follow.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+    if (_audioSyncService.isPlaying) {
+      await _audioSyncService.pause();
+    }
+    if (!mounted) return;
+    final stayInVerticalLandscape = _isLandscapeVerticalScroll(context);
+    if (!widget.settings.horizontalStaveStrip && !stayInVerticalLandscape) {
+      await widget.settings.setHorizontalStaveStrip(true);
+    }
+    final loopBounds = _resolveActiveLoopBounds();
+    var startIdx = _findStartEventIndexForCurrentViewport();
+    if (loopBounds != null && (startIdx < loopBounds.$1 || startIdx > loopBounds.$2)) {
+      startIdx = loopBounds.$1;
+    }
+    await _musicFollowService.startMidi(
+      timeline: _scoreTimeline,
+      initialIndex: startIdx,
+      loopStartIndex: loopBounds?.$1,
+      loopEndIndex: loopBounds?.$2,
+    );
+    if (mounted && _musicFollowService.isMidiActive && startIdx < _scoreTimeline.length) {
+      if (widget.settings.horizontalStaveStrip) {
+        _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+      } else {
+        _verticalViewportKey.currentState?.scrollToEvent(
+          _scoreTimeline[startIdx],
+          _stripSegments,
+          animate: true,
+          forceCenter: true,
+        );
+      }
+      final devices = _musicFollowService.connectedMidiDevices;
+      ScaffoldMessenger.of(context).clearSnackBars();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            devices.isEmpty
+                ? 'MIDI Follow active — connect a USB or Bluetooth MIDI keyboard to play.'
+                : 'MIDI Follow connected: ${devices.join(", ")}',
+          ),
+          behavior: SnackBarBehavior.floating,
+        ),
+      );
+    }
+  }
+
+  Future<void> _openSightReadVideoFromRecording(SightReadingRecording recording) async {
+    final doc = _session?.document;
+    if (!widget.settings.horizontalStaveStrip) {
+      await widget.settings.setHorizontalStaveStrip(true);
+    }
+    final displayName = '${doc?.fileName ?? 'Score'} (Sight-Read)';
+    final loaded = await _audioSyncService.loadRecordedSession(
+      recording: recording,
+      displayName: displayName,
+      timeline: _scoreTimeline,
+      activeSection: _activePracticeSection,
+    );
+    if (!mounted || !loaded) return;
+    final initialPos = _audioSyncService.currentPlayheadPosition;
+    if (initialPos != null) {
+      _stripViewportKey.currentState?.scrollToPosition(initialPos, animate: false);
+    }
+    await _openVideoExportSheet(title: 'Save Sight-Reading Recording');
+  }
+
+  Future<void> _toggleSightReadRecording() async {
+    final doc = _session?.document;
+    if (_musicFollowService.isRecording) {
+      final recording = await _musicFollowService.stopRecording();
+      if (!mounted) return;
+      if (recording == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Recording was too short to save.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
+      final loopBounds = _resolveActiveLoopBounds();
+      final isLand = _isLandscape(context);
+      final modeLabel = widget.settings.horizontalStaveStrip
+          ? 'horizontal_scroll'
+          : (isLand ? 'vertical_scroll_landscape' : 'vertical_scroll');
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: Theme.of(context).colorScheme.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        builder: (_) => MicFollowDiagnosticSheet(
+          recording: recording,
+          scoreFileName: doc?.fileName ?? 'Score',
+          readerMode: modeLabel,
+          orientation: isLand ? 'landscape' : 'portrait',
+          limitRecoveryToScreen: widget.settings.limitRecoveryToScreen,
+          loopStartIndex: loopBounds?.$1,
+          loopEndIndex: loopBounds?.$2,
+          timeline: _scoreTimeline,
+          canExportVideo: _stripSegments.isNotEmpty,
+          onExportVideo: () => unawaited(_openSightReadVideoFromRecording(recording)),
+        ),
+      );
+      return;
+    }
+
+    if (!MusicFollowService.isSupportedPlatform) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Mic Follow recording is available on Android.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+    if (_scoreTimeline.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No labeled notes found in this score to record.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (_audioSyncService.hasAudio) {
+      await _audioSyncService.unload();
+    }
+    if (!mounted) return;
+    final stayInVerticalLandscape = _isLandscapeVerticalScroll(context);
+    if (!widget.settings.horizontalStaveStrip && !stayInVerticalLandscape) {
+      await widget.settings.setHorizontalStaveStrip(true);
+    }
+
+    final loopBounds = _resolveActiveLoopBounds();
+    var startIdx = _findStartEventIndexForCurrentViewport();
+    if (loopBounds != null && (startIdx < loopBounds.$1 || startIdx > loopBounds.$2)) {
+      startIdx = loopBounds.$1;
+    }
+    final tempDir = await getTemporaryDirectory();
+    final wavPath = p.join(
+      tempDir.path,
+      'cmusic_sightread_${DateTime.now().millisecondsSinceEpoch}.wav',
+    );
+    final started = await _musicFollowService.startRecording(
+      timeline: _scoreTimeline,
+      outputWavPath: wavPath,
+      initialIndex: startIdx,
+      loopStartIndex: loopBounds?.$1,
+      loopEndIndex: loopBounds?.$2,
+    );
+    if (mounted && started && startIdx < _scoreTimeline.length) {
+      if (widget.settings.horizontalStaveStrip) {
+        _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+      } else {
+        _verticalViewportKey.currentState?.scrollToEvent(
+          _scoreTimeline[startIdx],
+          _stripSegments,
+          animate: true,
+          forceCenter: true,
+        );
+      }
     }
   }
 
@@ -1280,9 +1626,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     if (_musicFollowService.isActive) {
       await _musicFollowService.stop();
     }
-    if (_voiceService.isActive) {
-      await _voiceService.stop();
-    }
     if (!widget.settings.horizontalStaveStrip) {
       await widget.settings.setHorizontalStaveStrip(true);
     }
@@ -1293,11 +1636,16 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       activeSection: _activePracticeSection,
     );
     if (ok && mounted) {
-      _stripViewportKey.currentState?.scrollToFractionalEvent(0.0);
+      final initialPos = _audioSyncService.currentPlayheadPosition;
+      if (initialPos != null) {
+        _stripViewportKey.currentState?.scrollToPosition(initialPos, animate: false);
+      } else {
+        _stripViewportKey.currentState?.scrollToFractionalEvent(0.0);
+      }
     }
   }
 
-  Future<void> _openVideoExportSheet() async {
+  Future<void> _openVideoExportSheet({String? title}) async {
     final doc = _session?.document;
     if (doc == null || _stripSegments.isEmpty) return;
     if (!_audioSyncService.hasAudio) {
@@ -1311,15 +1659,18 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      isDismissible: false,
+      isDismissible: true,
       backgroundColor: Theme.of(context).colorScheme.surface,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
       builder: (_) => VideoExportSheet(
         scoreName: doc.fileName,
+        title: title ?? 'Convert to Scrolling Score Video',
         audioService: _audioSyncService,
         activeSection: _activePracticeSection,
+        initialShowPlayhead: widget.settings.showPlayheadCursor,
+        initialShowBoxes: widget.settings.showPlayedNoteBoxes,
         onStartExport: ({
           required int width,
           required int height,
@@ -1508,66 +1859,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     );
   }
 
-  Future<void> _toggleVoiceControl() async {
-    if (_voiceService.isActive) {
-      await _voiceService.stop();
-      return;
-    }
-    if (_musicFollowService.isActive) {
-      await _musicFollowService.stop();
-    }
-    if (!VoiceCommandService.isSupportedPlatform) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Offline Vosk voice control is available on Android & iOS.'),
-            behavior: SnackBarBehavior.floating,
-          ),
-        );
-      }
-      return;
-    }
-
-    final cached = await VoiceCommandService.isModelCached();
-    if (!cached && mounted) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: const Text('Download Offline Voice Model'),
-          content: const Text(
-            'CheatMusic uses an offline Vosk English speech model (~40 MB) to listen for '
-            '"next" and "back" hands-free.\n\n'
-            'It downloads once and works 100% offline afterwards.',
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Cancel'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(true),
-              child: const Text('Download & Start'),
-            ),
-          ],
-        ),
-      );
-      if (ok != true) return;
-    }
-
-    // Automatically turn on Stave Focus Mode if in landscape phone orientation so "next"
-    // advances smoothly grand-staff by grand-staff.
-    if (mounted) {
-      final sz = MediaQuery.sizeOf(context);
-      if (sz.width > sz.height &&
-          sz.shortestSide < 600 &&
-          !widget.settings.staveFocusMode &&
-          !widget.settings.horizontalStaveStrip) {
-        await widget.settings.setStaveFocusMode(true);
-      }
-    }
-    await _voiceService.start();
-  }
-
   void _handleKeyEvent(KeyEvent event) {
     if (event is! KeyDownEvent) return;
     final key = event.logicalKey;
@@ -1685,30 +1976,15 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
                             right: 12,
                             child: SafeArea(
                               child: Center(
-                                child: _buildSectionPickerBanner(context),
-                              ),
-                            ),
-                          ),
-
-                        // Floating Voice Control or Music Follow status pill (visible even in Full Screen)
-                        if (doc != null &&
-                            (_voiceService.isActive ||
-                                _voiceService.state == VoiceServiceState.error ||
-                                _musicFollowService.isActive ||
-                                _musicFollowService.state == MusicFollowState.error))
-                          Positioned(
-                            top: (showTopBar && _mode == ReaderMode.view)
-                                ? (size.width < 760 ? 112 : 72)
-                                : 12,
-                            left: 12,
-                            right: (showInspector && useSideRail && !_inspectorOnLeft) ? 312 : 12,
-                            child: SafeArea(
-                              child: Align(
-                                alignment: Alignment.topRight,
-                                child: (_musicFollowService.isActive ||
-                                        _musicFollowService.state == MusicFollowState.error)
-                                    ? _buildMusicFollowPill(context)
-                                    : _buildVoicePill(context),
+                                child: SectionPickerBanner(
+                                  isPickingStart: _pickingSectionStart,
+                                  onUseHere: () {
+                                    final pos =
+                                        _stripViewportKey.currentState?.getCurrentPlayheadPosition();
+                                    if (pos != null) _handleStripPointPicked(pos);
+                                  },
+                                  onCancel: _cancelCustomSectionPick,
+                                ),
                               ),
                             ),
                           ),
@@ -1720,12 +1996,46 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
                             left: 0,
                             right: 0,
                             child: IgnorePointer(
-                              ignoring: !showBottomBar && !_audioSyncService.hasAudio,
+                              ignoring: !showBottomBar &&
+                                  !_audioSyncService.hasAudio &&
+                                  !_musicFollowService.isRecording,
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
+                                  if (_musicFollowService.isRecording && _mode == ReaderMode.view)
+                                    SightReadRecordBar(
+                                      recordingDurationMs: _musicFollowService.recordingDurationMs,
+                                      flaggedErrorCount: _musicFollowService.flaggedErrorCount,
+                                      showBoxes: widget.settings.showPlayedNoteBoxes,
+                                      showCursor: widget.settings.showPlayheadCursor,
+                                      onStopAndSave: () => unawaited(_toggleSightReadRecording()),
+                                      onFlagError: () {
+                                        HapticFeedback.lightImpact();
+                                        _musicFollowService.flagDiagnosticError();
+                                      },
+                                      onToggleBoxes: (v) =>
+                                          unawaited(widget.settings.setShowPlayedNoteBoxes(v)),
+                                      onToggleCursor: (v) =>
+                                          unawaited(widget.settings.setShowPlayheadCursor(v)),
+                                    ),
                                   if (_audioSyncService.hasAudio && _mode == ReaderMode.view)
-                                    _buildAudioSyncBar(context),
+                                    AudioSyncOverlayBar(
+                                      service: _audioSyncService,
+                                      showBoxes: widget.settings.showPlayedNoteBoxes,
+                                      showCursor: widget.settings.showPlayheadCursor,
+                                      onToggleBoxes: (v) =>
+                                          unawaited(widget.settings.setShowPlayedNoteBoxes(v)),
+                                      onToggleCursor: (v) =>
+                                          unawaited(widget.settings.setShowPlayheadCursor(v)),
+                                      onTogglePlayPause: () =>
+                                          unawaited(_audioSyncService.togglePlayPause()),
+                                      onSeek: (ms) => unawaited(_audioSyncService.seekTo(ms)),
+                                      onSelectSpeed: (speed) =>
+                                          unawaited(_audioSyncService.setPlaybackSpeed(speed)),
+                                      onExportVideo: () => unawaited(_openVideoExportSheet()),
+                                      onPickAudio: () => unawaited(_pickAndLoadAudio()),
+                                      onClose: () => unawaited(_audioSyncService.unload()),
+                                    ),
                                   IgnorePointer(
                                     ignoring: !showBottomBar,
                                     child: AnimatedSlide(
@@ -1837,7 +2147,10 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         activeEventIndex: _audioSyncService.hasAudio
             ? _audioSyncService.currentEventIndex
             : (_musicFollowService.isActive ? _musicFollowService.currentEventIndex : null),
+        playheadPosition:
+            _audioSyncService.hasAudio ? _audioSyncService.currentPlayheadPosition : null,
         showPlayedNoteBoxes: widget.settings.showPlayedNoteBoxes,
+        showPlayheadCursor: widget.settings.showPlayheadCursor,
         matchedEventIndices: _audioSyncService.hasAudio
             ? _audioSyncService.playedEventIndices
             : _musicFollowService.matchedEventIndices,
@@ -1870,11 +2183,12 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         onManualScrollToEvent: (evIdx) {
           _musicFollowService.syncToEventIndex(evIdx);
         },
+        initialPosition: _pendingHorizontalPosition,
       );
     }
 
     if (widget.settings.continuousScroll) {
-      return _ContinuousSheetViewport(
+      return ContinuousSheetViewport(
         key: _verticalViewportKey,
         document: doc,
         mode: _mode,
@@ -1883,6 +2197,17 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         activeFocusArea: _activeFocusArea,
         selectedPageIndex: _selectedPageIndex,
         selectedFeature: _selectedFeature,
+        segments: _stripSegments,
+        timeline: _scoreTimeline,
+        activeEventIndex: (_mode == ReaderMode.view && _musicFollowService.isActive)
+            ? _musicFollowService.currentEventIndex
+            : null,
+        showPlayedNoteBoxes: widget.settings.showPlayedNoteBoxes,
+        showPlayheadCursor: widget.settings.showPlayheadCursor,
+        matchedEventIndices: _musicFollowService.matchedEventIndices,
+        skippedEventIndices: _musicFollowService.skippedEventIndices,
+        initialPageIndex: _pendingVerticalAnchor?.$1,
+        initialNativeY: _pendingVerticalAnchor?.$2,
         imageVersion: _imageVersion,
         imageForPage: _displayImageForPage,
         requestPage: (idx) => unawaited(_ensureBaseDecoded(idx)),
@@ -1914,6 +2239,9 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             _preloadAround(newPage, bakeNow: !_isActivelyScrolling);
           }
         },
+        onManualScrollToEvent: (evIdx) {
+          _musicFollowService.syncToEventIndex(evIdx);
+        },
       );
     }
 
@@ -1934,7 +2262,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       itemBuilder: (context, slot) {
         if (!spread) {
           unawaited(_ensureBaseDecoded(slot));
-          return _HorizontalSheetPage(
+          return HorizontalSheetPage(
             key: ValueKey('page_$slot'),
             pageIndex: slot,
             pageData: doc.pages[slot],
@@ -1957,7 +2285,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         return Row(
           children: [
             Expanded(
-              child: _HorizontalSheetPage(
+              child: HorizontalSheetPage(
                 key: ValueKey('spread_l_$leftIdx'),
                 pageIndex: leftIdx,
                 pageData: doc.pages[leftIdx],
@@ -1975,7 +2303,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             Container(width: 2, color: Colors.black54),
             Expanded(
               child: rightIdx < total
-                  ? _HorizontalSheetPage(
+                  ? HorizontalSheetPage(
                       key: ValueKey('spread_r_$rightIdx'),
                       pageIndex: rightIdx,
                       pageData: doc.pages[rightIdx],
@@ -2133,40 +2461,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     );
 
     final rightControls = <Widget>[
-      if (_mode == ReaderMode.view)
-        IconButton(
-          tooltip: _audioSyncService.hasAudio
-              ? 'Change Audio File'
-              : 'Sync Audio File & Export Video',
-          visualDensity: VisualDensity.compact,
-          icon: Icon(
-            Icons.audiotrack_rounded,
-            color: _audioSyncService.hasAudio
-                ? const Color(0xFF00E5FF)
-                : Colors.white,
-          ),
-          onPressed: _pickAndLoadAudio,
-        ),
-      if (_mode == ReaderMode.view)
-        IconButton(
-          tooltip: _voiceService.isActive
-              ? 'Stop Voice Control'
-              : 'Voice Control ("next" / "back")',
-          visualDensity: VisualDensity.compact,
-          icon: Icon(
-            _voiceService.isListening
-                ? Icons.mic_rounded
-                : _voiceService.isActive
-                    ? Icons.mic_off_rounded
-                    : Icons.mic_none_rounded,
-            color: _voiceService.isListening
-                ? const Color(0xFF00E676)
-                : _voiceService.isActive
-                    ? const Color(0xFFFFB74D)
-                    : Colors.white,
-          ),
-          onPressed: _toggleVoiceControl,
-        ),
       IconButton(
         tooltip: 'Display & Color Scheme',
         visualDensity: VisualDensity.compact,
@@ -2264,337 +2558,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     );
   }
 
-  Widget _buildVoicePill(BuildContext context) {
-    final st = _voiceService.state;
-    final flash = _voiceBannerText;
-
-    Color bg = const Color(0xE0181B20);
-    Color accent = const Color(0xFF00E676);
-    String label;
-    Widget leading;
-
-    if (flash != null) {
-      bg = const Color(0xEB00C853);
-      accent = Colors.black;
-      label = flash;
-      leading = const Icon(Icons.bolt_rounded, size: 16, color: Colors.black);
-    } else if (st == VoiceServiceState.downloadingModel ||
-        st == VoiceServiceState.loadingModel) {
-      accent = const Color(0xFF40C4FF);
-      label = _voiceService.statusMessage;
-      leading = const SizedBox(
-        width: 14,
-        height: 14,
-        child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF40C4FF)),
-      );
-    } else if (st == VoiceServiceState.listening) {
-      label = 'Say "next" / "back"';
-      leading = const Icon(Icons.mic_rounded, size: 16, color: Color(0xFF00E676));
-    } else if (st == VoiceServiceState.paused) {
-      accent = const Color(0xFFFFB74D);
-      label = 'Voice paused (tap to resume)';
-      leading = const Icon(Icons.mic_off_rounded, size: 16, color: Color(0xFFFFB74D));
-    } else {
-      accent = const Color(0xFFFF6B6B);
-      label = _voiceService.statusMessage.isNotEmpty
-          ? _voiceService.statusMessage
-          : 'Voice error';
-      leading = const Icon(Icons.error_outline_rounded, size: 16, color: Color(0xFFFF6B6B));
-    }
-
-    return Material(
-      color: bg,
-      borderRadius: BorderRadius.circular(20),
-      elevation: 4,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: () {
-          if (st == VoiceServiceState.listening || st == VoiceServiceState.paused) {
-            unawaited(_voiceService.togglePause());
-          } else if (st == VoiceServiceState.error) {
-            unawaited(_voiceService.stop());
-          }
-        },
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: accent.withValues(alpha: 0.45)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              leading,
-              const SizedBox(width: 7),
-              Flexible(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 220),
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: flash != null ? Colors.black : Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-              if (st == VoiceServiceState.listening || st == VoiceServiceState.paused) ...[
-                const SizedBox(width: 4),
-                GestureDetector(
-                  onTap: () => unawaited(_voiceService.stop()),
-                  child: const Icon(Icons.close_rounded, size: 15, color: Colors.white60),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  String _formatAudioTime(int ms) {
-    final totalSec = (ms / 1000).floor().clamp(0, 359999);
-    final m = totalSec ~/ 60;
-    final s = totalSec % 60;
-    return '$m:${s.toString().padLeft(2, '0')}';
-  }
-
-  Widget _buildAudioSyncBar(BuildContext context) {
-    final svc = _audioSyncService;
-    final analyzing = svc.isAnalyzing;
-    final isErr = svc.state == AudioSyncState.error;
-    final dur = math.max(1, svc.durationMs);
-    final pos = svc.positionMs.clamp(0, dur);
-
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xF0151A22),
-        border: Border(
-          top: BorderSide(color: const Color(0xFF00E5FF).withValues(alpha: 0.35)),
-        ),
-      ),
-      padding: const EdgeInsets.fromLTRB(10, 6, 8, 4),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Row(
-            children: [
-              if (analyzing)
-                const Padding(
-                  padding: EdgeInsets.all(8),
-                  child: SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF00E5FF)),
-                  ),
-                )
-              else
-                IconButton(
-                  tooltip: svc.isPlaying ? 'Pause Audio' : 'Play Synced Audio',
-                  visualDensity: VisualDensity.compact,
-                  icon: Icon(
-                    svc.isPlaying ? Icons.pause_circle_filled_rounded : Icons.play_circle_filled_rounded,
-                    color: isErr ? const Color(0xFFFF6B6B) : const Color(0xFF00E5FF),
-                    size: 28,
-                  ),
-                  onPressed: isErr ? null : () => unawaited(svc.togglePlayPause()),
-                ),
-              const SizedBox(width: 4),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      svc.audioName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    Text(
-                      analyzing || isErr
-                          ? svc.statusMessage
-                          : '${_formatAudioTime(pos)} / ${_formatAudioTime(svc.durationMs)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color: isErr ? const Color(0xFFFF6B6B) : Colors.white70,
-                        fontSize: 11,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              if (!analyzing && !isErr)
-                FilledButton.tonalIcon(
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  ),
-                  onPressed: _openVideoExportSheet,
-                  icon: const Icon(Icons.videocam_rounded, size: 16),
-                  label: const Text('Video', style: TextStyle(fontSize: 11.5)),
-                ),
-              IconButton(
-                tooltip: 'Select Different Audio File',
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.folder_open_rounded, size: 18, color: Colors.white70),
-                onPressed: analyzing ? null : _pickAndLoadAudio,
-              ),
-              IconButton(
-                tooltip: 'Close Audio Sync',
-                visualDensity: VisualDensity.compact,
-                icon: const Icon(Icons.close_rounded, size: 18, color: Colors.white70),
-                onPressed: () => unawaited(svc.unload()),
-              ),
-            ],
-          ),
-          if (!analyzing && !isErr && svc.durationMs > 0)
-            SizedBox(
-              height: 24,
-              child: SliderTheme(
-                data: SliderTheme.of(context).copyWith(
-                  trackHeight: 2.5,
-                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                  overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
-                ),
-                child: Slider(
-                  value: pos.toDouble(),
-                  min: 0,
-                  max: dur.toDouble(),
-                  onChanged: (v) => unawaited(svc.seekTo(v.round())),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSectionPickerBanner(BuildContext context) {
-    final isStart = _pickingSectionStart;
-    final accent = isStart ? const Color(0xFF00E676) : const Color(0xFFFFB74D);
-    return Material(
-      color: const Color(0xEB181B20),
-      borderRadius: BorderRadius.circular(14),
-      elevation: 6,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: accent.withValues(alpha: 0.7)),
-        ),
-        child: Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          alignment: WrapAlignment.center,
-          children: [
-            Icon(
-              isStart ? Icons.first_page_rounded : Icons.last_page_rounded,
-              size: 18,
-              color: accent,
-            ),
-            Text(
-              isStart
-                  ? 'Step 1/2: Tap score for Loop START'
-                  : 'Step 2/2: Tap score for Loop END',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 12.5,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-            TextButton(
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                foregroundColor: accent,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              ),
-              onPressed: () {
-                final pos = _stripViewportKey.currentState?.getCurrentPlayheadPosition();
-                if (pos != null) _handleStripPointPicked(pos);
-              },
-              child: const Text('Use Here', style: TextStyle(fontSize: 12)),
-            ),
-            TextButton(
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                foregroundColor: Colors.white70,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              ),
-              onPressed: _cancelCustomSectionPick,
-              child: const Text('Cancel', style: TextStyle(fontSize: 12)),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildMusicFollowPill(BuildContext context) {
-    final isErr = _musicFollowService.state == MusicFollowState.error;
-    final pitch = _musicFollowService.detectedPitchLabel;
-    final accent = isErr ? const Color(0xFFFF6B6B) : const Color(0xFF00E5FF);
-    final label = isErr
-        ? (_musicFollowService.statusMessage.isNotEmpty
-            ? _musicFollowService.statusMessage
-            : 'Mic follow error')
-        : (pitch.isNotEmpty ? 'Following • ♪ $pitch' : 'Listening for music...');
-
-    return Material(
-      color: const Color(0xE0181B20),
-      borderRadius: BorderRadius.circular(20),
-      elevation: 4,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(20),
-        onTap: () => unawaited(_musicFollowService.stop()),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: accent.withValues(alpha: 0.5)),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                isErr ? Icons.error_outline_rounded : Icons.graphic_eq_rounded,
-                size: 16,
-                color: accent,
-              ),
-              const SizedBox(width: 7),
-              Flexible(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 220),
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 6),
-              const Icon(Icons.close_rounded, size: 15, color: Colors.white60),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
   Widget _buildBottomBar(BuildContext context, CmusicDocument doc) {
     final total = doc.pages.length;
     final inStripMode = widget.settings.horizontalStaveStrip &&
@@ -2602,7 +2565,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         _stripSegments.isNotEmpty;
     final focusArea = inStripMode ? null : _activeFocusArea;
     final inStaveFocus = focusArea != null;
-    final isCompact = MediaQuery.sizeOf(context).width < (inStripMode ? 900 : 680);
+    final isCompact = MediaQuery.sizeOf(context).width < (inStripMode ? 900 : 1120);
     final safeStripIdx = inStripMode
         ? _currentStripIndex.clamp(0, _stripSegments.length - 1)
         : 0;
@@ -2703,16 +2666,55 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
 
     final micFollowChip = FilterChip(
       label: const Text('Mic Follow', style: TextStyle(fontSize: 11)),
-      selected: _musicFollowService.isActive,
+      selected: _musicFollowService.isMicActive && !_musicFollowService.isRecording,
       onSelected: (_) => unawaited(_toggleMusicFollow()),
       visualDensity: VisualDensity.compact,
       showCheckmark: false,
       avatar: Icon(
         Icons.graphic_eq_rounded,
         size: 15,
-        color: _musicFollowService.isActive
+        color: (_musicFollowService.isMicActive && !_musicFollowService.isRecording)
             ? const Color(0xFF00E5FF)
             : Colors.white60,
+      ),
+    );
+
+    final midiCount = _musicFollowService.connectedMidiDevices.length;
+    final midiFollowChip = FilterChip(
+      label: Text(
+        _musicFollowService.isMidiActive && midiCount > 0 ? 'MIDI ($midiCount)' : 'MIDI',
+        style: const TextStyle(fontSize: 11),
+      ),
+      selected: _musicFollowService.isMidiActive,
+      onSelected: (_) => unawaited(_toggleMidiFollow()),
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+      avatar: Icon(
+        Icons.piano_rounded,
+        size: 15,
+        color: _musicFollowService.isMidiActive
+            ? const Color(0xFF00E5FF)
+            : Colors.white60,
+      ),
+    );
+
+    final recordChip = FilterChip(
+      label: Text(
+        _musicFollowService.isRecording ? 'Stop Rec' : 'Record',
+        style: const TextStyle(fontSize: 11),
+      ),
+      selected: _musicFollowService.isRecording,
+      onSelected: (_) => unawaited(_toggleSightReadRecording()),
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+      avatar: Icon(
+        _musicFollowService.isRecording
+            ? Icons.stop_circle_rounded
+            : Icons.fiber_manual_record_rounded,
+        size: 15,
+        color: _musicFollowService.isRecording
+            ? const Color(0xFFFF5252)
+            : const Color(0xCCFF6B6B),
       ),
     );
 
@@ -2737,6 +2739,21 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         size: 15,
         color: widget.settings.showPlayedNoteBoxes
             ? const Color(0xFF00E676)
+            : Colors.white60,
+      ),
+    );
+
+    final cursorChip = FilterChip(
+      label: const Text('Cursor', style: TextStyle(fontSize: 11)),
+      selected: widget.settings.showPlayheadCursor,
+      onSelected: widget.settings.setShowPlayheadCursor,
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+      avatar: Icon(
+        Icons.align_horizontal_center_rounded,
+        size: 15,
+        color: widget.settings.showPlayheadCursor
+            ? const Color(0xFF00E5FF)
             : Colors.white60,
       ),
     );
@@ -2806,14 +2823,76 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
 
     final videoChip = ActionChip(
       label: const Text('Video', style: TextStyle(fontSize: 11)),
-      onPressed: _openVideoExportSheet,
+      onPressed: () => unawaited(_openVideoExportSheet()),
       visualDensity: VisualDensity.compact,
       avatar: const Icon(Icons.videocam_outlined, size: 15, color: Colors.white70),
     );
 
+    final allowVerticalLandscapeMicFollow = !inStripMode &&
+        widget.settings.continuousScroll &&
+        _mode == ReaderMode.view &&
+        _isLandscape(context);
+
     final modeChips = inStripMode
-        ? <Widget>[stripChip, loopChip, micFollowChip, audioChip, videoChip, boxesChip, paddingChip]
-        : <Widget>[stripChip, staveSnapChip, autoFitChip];
+        ? <Widget>[
+            stripChip,
+            loopChip,
+            micFollowChip,
+            midiFollowChip,
+            recordChip,
+            audioChip,
+            videoChip,
+            boxesChip,
+            cursorChip,
+            paddingChip,
+          ]
+        : <Widget>[
+            stripChip,
+            if (allowVerticalLandscapeMicFollow || _musicFollowService.isMicActive) micFollowChip,
+            recordChip,
+            if (allowVerticalLandscapeMicFollow && _musicFollowService.isActive) ...[
+              boxesChip,
+              cursorChip,
+            ],
+            staveSnapChip,
+            autoFitChip,
+          ];
+
+    final hasActiveStripTool = _musicFollowService.isActive ||
+        _audioSyncService.hasAudio ||
+        _activePracticeSection != null;
+
+    final stripToolsToggle = ActionChip(
+      label: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            _stripControlsExpanded ? 'Hide Tools' : 'Tools',
+            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
+          ),
+          if (hasActiveStripTool && !_stripControlsExpanded) ...[
+            const SizedBox(width: 5),
+            Container(
+              width: 6,
+              height: 6,
+              decoration: const BoxDecoration(
+                color: Color(0xFF00E5FF),
+                shape: BoxShape.circle,
+              ),
+            ),
+          ],
+        ],
+      ),
+      avatar: Icon(
+        _stripControlsExpanded
+            ? Icons.keyboard_arrow_down_rounded
+            : Icons.keyboard_arrow_up_rounded,
+        size: 16,
+        color: hasActiveStripTool ? const Color(0xFF00E5FF) : Colors.white70,
+      ),
+      visualDensity: VisualDensity.compact,
+      onPressed: () => setState(() => _stripControlsExpanded = !_stripControlsExpanded),
+    );
 
     return Container(
       decoration: BoxDecoration(
@@ -2826,1253 +2905,143 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         top: false,
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: isCompact
+          child: inStripMode
               ? Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Row(
-                      children: [
-                        prevBtn,
-                        Expanded(child: sliderWidget),
-                        nextBtn,
-                      ],
-                    ),
-                    SizedBox(
-                      width: double.infinity,
-                      child: Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        spacing: 8,
-                        runSpacing: 4,
+                    if (isCompact) ...[
+                      Row(
                         children: [
-                          Padding(
-                            padding: const EdgeInsets.only(left: 8),
-                            child: Text(
-                              statusLabel,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.w500,
-                                fontSize: 12,
+                          prevBtn,
+                          Expanded(child: sliderWidget),
+                          nextBtn,
+                        ],
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.only(left: 8),
+                              child: Text(
+                                statusLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w500,
+                                  fontSize: 12,
+                                ),
                               ),
                             ),
                           ),
-                          Wrap(
+                          stripToolsToggle,
+                        ],
+                      ),
+                    ] else
+                      Row(
+                        children: [
+                          prevBtn,
+                          Text(
+                            statusLabel,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w500,
+                              fontSize: 12,
+                            ),
+                          ),
+                          Expanded(child: sliderWidget),
+                          nextBtn,
+                          const SizedBox(width: 6),
+                          stripToolsToggle,
+                        ],
+                      ),
+                    AnimatedSize(
+                      duration: const Duration(milliseconds: 180),
+                      curve: Curves.easeOut,
+                      alignment: Alignment.topCenter,
+                      child: _stripControlsExpanded
+                          ? Padding(
+                              padding: const EdgeInsets.only(top: 6),
+                              child: SizedBox(
+                                width: double.infinity,
+                                child: Wrap(
+                                  spacing: 6,
+                                  runSpacing: 4,
+                                  children: modeChips,
+                                ),
+                              ),
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                )
+              : (isCompact
+                  ? Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            prevBtn,
+                            Expanded(child: sliderWidget),
+                            nextBtn,
+                          ],
+                        ),
+                        SizedBox(
+                          width: double.infinity,
+                          child: Wrap(
+                            alignment: WrapAlignment.spaceBetween,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            spacing: 8,
+                            runSpacing: 4,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: Text(
+                                  statusLabel,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w500,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: modeChips,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                    )
+                  : Row(
+                      children: [
+                        prevBtn,
+                        Text(
+                          statusLabel,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w500,
+                            fontSize: 12,
+                          ),
+                        ),
+                        Expanded(child: sliderWidget),
+                        nextBtn,
+                        const SizedBox(width: 4),
+                        Flexible(
+                          flex: 0,
+                          child: Wrap(
                             spacing: 6,
                             runSpacing: 4,
                             children: modeChips,
                           ),
-                        ],
-                      ),
-                    ),
-                  ],
-                )
-              : Row(
-                  children: [
-                    prevBtn,
-                    Text(
-                      statusLabel,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w500,
-                        fontSize: 12,
-                      ),
-                    ),
-                    Expanded(child: sliderWidget),
-                    nextBtn,
-                    const SizedBox(width: 4),
-                    Flexible(
-                      flex: 0,
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: modeChips,
-                      ),
-                    ),
-                  ],
-                ),
+                        ),
+                      ],
+                    )),
         ),
       ),
     );
   }
 }
 
-/// Lightweight camera + live Add-Mode drag overlay notifier driving
-/// [_ContinuousSheetCanvasPainter] directly with ZERO setState during scroll/zoom/draw.
-class _ViewportCamera extends ChangeNotifier {
-  double zoom = 1.0;
-  double scrollY = 0.0;
-  double panX = 0.0;
-
-  // Live Add-Mode drag-box state (in native page image coordinates).
-  int? drawPageIndex;
-  Offset? drawStartImg;
-  Offset? drawEndImg;
-  Offset? drawFingerScreen;
-
-  void update({required double zoom, required double scrollY, required double panX}) {
-    if (this.zoom == zoom && this.scrollY == scrollY && this.panX == panX) return;
-    this.zoom = zoom;
-    this.scrollY = scrollY;
-    this.panX = panX;
-    notifyListeners();
-  }
-
-  void updateDraw({
-    required int? pageIndex,
-    required Offset? startImg,
-    required Offset? endImg,
-    required Offset? fingerScreen,
-  }) {
-    drawPageIndex = pageIndex;
-    drawStartImg = startImg;
-    drawEndImg = endImg;
-    drawFingerScreen = fingerScreen;
-    notifyListeners();
-  }
-
-  void clearDraw() {
-    if (drawPageIndex == null) return;
-    drawPageIndex = null;
-    drawStartImg = null;
-    drawEndImg = null;
-    drawFingerScreen = null;
-    notifyListeners();
-  }
-}
-
-/// Unified 120 FPS vertical scroll + pinch-to-zoom + Edit/Add + Stave Focus canvas viewport.
-class _ContinuousSheetViewport extends StatefulWidget {
-  final CmusicDocument document;
-  final ReaderMode mode;
-  final bool autoCenter;
-  final bool staveFocusMode;
-  final StaveFocusArea? activeFocusArea;
-  final int? selectedPageIndex;
-  final CmusicFeature? selectedFeature;
-  final ValueListenable<int> imageVersion;
-  final ui.Image? Function(int pageIndex) imageForPage;
-  final void Function(int pageIndex) requestPage;
-  final VoidCallback onCenterTap;
-  final ValueChanged<int> onStaveEdgeStep;
-  final VoidCallback onScrollSettled;
-  final void Function(int pageIndex, Offset imgPos, double hitPadImg, double screenFracX) onEditTap;
-  final void Function(int pageIndex, Rect imgRect, double screenFracX) onAddBoxDrawn;
-  final ValueChanged<bool> onInteractionChanged;
-  final ValueChanged<int> onPageChanged;
-
-  const _ContinuousSheetViewport({
-    super.key,
-    required this.document,
-    required this.mode,
-    required this.autoCenter,
-    required this.staveFocusMode,
-    required this.activeFocusArea,
-    required this.selectedPageIndex,
-    required this.selectedFeature,
-    required this.imageVersion,
-    required this.imageForPage,
-    required this.requestPage,
-    required this.onCenterTap,
-    required this.onStaveEdgeStep,
-    required this.onScrollSettled,
-    required this.onEditTap,
-    required this.onAddBoxDrawn,
-    required this.onInteractionChanged,
-    required this.onPageChanged,
-  });
-
-  @override
-  State<_ContinuousSheetViewport> createState() => _ContinuousSheetViewportState();
-}
-
-class _ContinuousSheetViewportState extends State<_ContinuousSheetViewport>
-    with TickerProviderStateMixin {
-  static const double _pageGap = 10.0;
-  static const double _minZoom = 1.0;
-  static const double _maxZoom = 5.0;
-
-  final _ViewportCamera _camera = _ViewportCamera();
-
-  double _gestureStartZoom = 1.0;
-  double _gestureDocAnchorX = 0.0;
-  double _gestureDocAnchorY = 0.0;
-  bool _wasPinching = false;
-  bool _isDrawingBox = false;
-  bool _pendingScrollSnap = false;
-  Offset? _doubleTapPos;
-
-  late List<MusicHorizontalBounds> _cachedBounds;
-  late List<double> _nativeWidths;
-  late List<double> _nativeHeights;
-
-  Size _layoutViewport = Size.zero;
-  bool? _layoutAutoCenter;
-  List<Rect> _normCropRects = [];
-  List<double> _baseHeights = [];
-  List<double> _baseTops = [];
-  double _baseTotalHeight = 0.0;
-  int _reportedPage = 0;
-
-  late final AnimationController _flingController;
-  AnimationController? _zoomAnimController;
-
-  @override
-  void initState() {
-    super.initState();
-    _initDocumentBounds();
-    _flingController = AnimationController.unbounded(vsync: this)
-      ..addListener(_onFlingTick)
-      ..addStatusListener((status) {
-        if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
-          widget.onInteractionChanged(false);
-          if (_pendingScrollSnap) {
-            _pendingScrollSnap = false;
-            widget.onScrollSettled();
-          }
-        }
-      });
-  }
-
-  @override
-  void didUpdateWidget(covariant _ContinuousSheetViewport oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.document != widget.document) {
-      _initDocumentBounds();
-      _layoutViewport = Size.zero;
-    }
-    if (oldWidget.autoCenter != widget.autoCenter) {
-      _layoutAutoCenter = null;
-    }
-    if (oldWidget.mode != widget.mode && _isDrawingBox) {
-      _isDrawingBox = false;
-      _camera.clearDraw();
-    }
-  }
-
-  @override
-  void dispose() {
-    _flingController.dispose();
-    _zoomAnimController?.dispose();
-    _camera.dispose();
-    super.dispose();
-  }
-
-  void _initDocumentBounds() {
-    final pages = widget.document.pages;
-    _nativeWidths = List<double>.filled(pages.length, 1654.0);
-    _nativeHeights = List<double>.filled(pages.length, 2339.0);
-    _cachedBounds = List<MusicHorizontalBounds>.generate(pages.length, (i) {
-      final page = pages[i];
-      final w = page.width > 0 ? page.width.toDouble() : 1654.0;
-      final h = page.height > 0 ? page.height.toDouble() : 2339.0;
-      _nativeWidths[i] = w;
-      _nativeHeights[i] = h;
-      return MusicHorizontalBounds.fromPage(page, imageWidth: w, imageHeight: h);
-    });
-  }
-
-  void _stopAnimations() {
-    if (_flingController.isAnimating) _flingController.stop();
-    if (_zoomAnimController?.isAnimating == true) _zoomAnimController!.stop();
-  }
-
-  void _onFlingTick() {
-    final z = _camera.zoom;
-    final maxY = _maxScrollY(z);
-    final nextY = _flingController.value.clamp(0.0, maxY);
-    _camera.update(zoom: z, scrollY: nextY, panX: _camera.panX);
-    _updateVisiblePageReport();
-    if ((_flingController.value <= 0 && nextY == 0) ||
-        (_flingController.value >= maxY && nextY == maxY)) {
-      _flingController.stop();
-      widget.onInteractionChanged(false);
-      if (_pendingScrollSnap) {
-        _pendingScrollSnap = false;
-        widget.onScrollSettled();
-      }
-    }
-  }
-
-  void _ensureLayout(Size viewport) {
-    if (_layoutViewport == viewport && _layoutAutoCenter == widget.autoCenter) {
-      return;
-    }
-
-    // Preserve exact document anchor (page + vertical fraction) across resizes/rotations.
-    int? anchorPage;
-    double anchorFracY = 0.0;
-    if (_baseTops.isNotEmpty && _layoutViewport.height > 0) {
-      final centerDocY = (_camera.scrollY + _layoutViewport.height * 0.5) / _camera.zoom;
-      int p = 0;
-      for (var i = 0; i < _baseTops.length; i++) {
-        if (_baseTops[i] <= centerDocY) {
-          p = i;
-        } else {
-          break;
-        }
-      }
-      anchorPage = p;
-      anchorFracY = ((centerDocY - _baseTops[p]) / math.max(1.0, _baseHeights[p])).clamp(0.0, 1.0);
-    }
-
-    _layoutViewport = viewport;
-    _layoutAutoCenter = widget.autoCenter;
-
-    final n = _cachedBounds.length;
-    final vw = math.max(1.0, viewport.width);
-    _normCropRects = List<Rect>.filled(n, const Rect.fromLTWH(0, 0, 1, 1));
-    _baseHeights = List<double>.filled(n, 0.0);
-    _baseTops = List<double>.filled(n, 0.0);
-
-    double y = 0.0;
-    for (var i = 0; i < n; i++) {
-      final w = _nativeWidths[i];
-      final h = _nativeHeights[i];
-      final bounds = _cachedBounds[i];
-      double cropW = w;
-      if (widget.autoCenter && bounds.isTight) {
-        _normCropRects[i] = Rect.fromLTRB(bounds.left / w, 0.0, bounds.right / w, 1.0);
-        cropW = bounds.contentWidth;
-      } else {
-        _normCropRects[i] = const Rect.fromLTWH(0.0, 0.0, 1.0, 1.0);
-      }
-      final pageH = vw * (h / math.max(1.0, cropW));
-      _baseTops[i] = y;
-      _baseHeights[i] = pageH;
-      y += pageH + _pageGap;
-    }
-    _baseTotalHeight = math.max(0.0, y - (n > 0 ? _pageGap : 0.0));
-
-    final z = _camera.zoom;
-    double nextScrollY = _camera.scrollY;
-    if (anchorPage != null && anchorPage < _baseTops.length) {
-      final newCenterDocY = _baseTops[anchorPage] + anchorFracY * _baseHeights[anchorPage];
-      nextScrollY = newCenterDocY * z - viewport.height * 0.5;
-    }
-    _camera.update(
-      zoom: z,
-      scrollY: nextScrollY.clamp(0.0, _maxScrollY(z)),
-      panX: _camera.panX.clamp(0.0, _maxPanX(z)),
-    );
-  }
-
-  double _maxPanX(double zoom) => math.max(0.0, _layoutViewport.width * (zoom - 1.0));
-
-  double _maxScrollY(double zoom) =>
-      math.max(0.0, _baseTotalHeight * zoom - _layoutViewport.height);
-
-  /// Map a screen-local position to `(pageIndex, nativeImagePos, imgPxPerScreenPx)`.
-  (int, Offset, double)? _screenToPage(Offset screenPos) {
-    if (_baseTops.isEmpty || _layoutViewport.isEmpty) return null;
-    final z = _camera.zoom;
-    final scaledW = _layoutViewport.width * z;
-    final docY = (_camera.scrollY + screenPos.dy) / z;
-
-    for (var i = 0; i < _baseTops.length; i++) {
-      final top = _baseTops[i];
-      final h = _baseHeights[i];
-      if (docY >= top && docY <= top + h) {
-        final norm = _normCropRects[i];
-        final nativeW = _nativeWidths[i];
-        final nativeH = _nativeHeights[i];
-        final fracX = ((screenPos.dx + _camera.panX) / scaledW).clamp(0.0, 1.0);
-        final fracY = ((docY - top) / math.max(1.0, h)).clamp(0.0, 1.0);
-        final imgX = (norm.left + fracX * norm.width) * nativeW;
-        final imgY = (norm.top + fracY * norm.height) * nativeH;
-        final imgPxPerScreenPx = (norm.width * nativeW) / math.max(1.0, scaledW);
-        return (i, Offset(imgX, imgY), imgPxPerScreenPx);
-      }
-    }
-    return null;
-  }
-
-  /// Convert a screen position clamped onto a specific [pageIndex] (used while dragging a box).
-  Offset _screenToSpecificPage(int pageIndex, Offset screenPos) {
-    final z = _camera.zoom;
-    final scaledW = _layoutViewport.width * z;
-    final top = _baseTops[pageIndex];
-    final h = _baseHeights[pageIndex];
-    final norm = _normCropRects[pageIndex];
-    final nativeW = _nativeWidths[pageIndex];
-    final nativeH = _nativeHeights[pageIndex];
-    final docY = (_camera.scrollY + screenPos.dy) / z;
-    final fracX = ((screenPos.dx + _camera.panX) / scaledW).clamp(0.0, 1.0);
-    final fracY = ((docY - top) / math.max(1.0, h)).clamp(0.0, 1.0);
-    return Offset(
-      ((norm.left + fracX * norm.width) * nativeW).clamp(0.0, nativeW - 1),
-      ((norm.top + fracY * norm.height) * nativeH).clamp(0.0, nativeH - 1),
-    );
-  }
-
-  void jumpToPage(int pageIndex) {
-    if (_baseTops.isEmpty) return;
-    _pendingScrollSnap = false;
-    _stopAnimations();
-    final idx = pageIndex.clamp(0, _baseTops.length - 1);
-    final z = _camera.zoom;
-    final targetY = (_baseTops[idx] * z).clamp(0.0, _maxScrollY(z));
-    _reportedPage = idx;
-    _camera.update(zoom: z, scrollY: targetY, panX: _camera.panX);
-  }
-
-  /// Find the [StaveFocusArea] closest to the current vertical center of the viewport.
-  int findClosestStaveIndex(List<StaveFocusArea> areas) {
-    if (areas.isEmpty || _baseTops.isEmpty) return 0;
-    final centerDocY = (_camera.scrollY + _layoutViewport.height / 2.0) / _camera.zoom;
-    int pageIdx = 0;
-    for (var i = 0; i < _baseTops.length; i++) {
-      if (_baseTops[i] <= centerDocY) {
-        pageIdx = i;
-      } else {
-        break;
-      }
-    }
-    final fracY = ((centerDocY - _baseTops[pageIdx]) / math.max(1.0, _baseHeights[pageIdx]))
-        .clamp(0.0, 1.0);
-    final nativeY = fracY * _nativeHeights[pageIdx];
-    return StaveFocusFraming.findClosestIndex(areas, pageIdx, nativeY);
-  }
-
-  /// Smoothly center the viewport vertically on [area.centerY] (using barline row centers).
-  void focusStaveArea(StaveFocusArea area, {bool animate = true}) {
-    if (_baseTops.isEmpty || _layoutViewport.isEmpty) return;
-    final pIdx = area.pageIndex.clamp(0, _baseTops.length - 1);
-    _pendingScrollSnap = false;
-    _stopAnimations();
-
-    // Reset horizontal pan and zoom cleanly to 1.0 so the auto-centered grand staff fills width.
-    const targetZoom = 1.0;
-    const targetPanX = 0.0;
-    final fracY = (area.centerY / math.max(1.0, _nativeHeights[pIdx])).clamp(0.0, 1.0);
-    final docCenterY = _baseTops[pIdx] + fracY * _baseHeights[pIdx];
-    final targetScrollY =
-        (docCenterY * targetZoom - _layoutViewport.height / 2.0).clamp(0.0, _maxScrollY(targetZoom));
-
-    _reportedPage = pIdx;
-    if (!animate) {
-      _camera.update(zoom: targetZoom, scrollY: targetScrollY, panX: targetPanX);
-      return;
-    }
-
-    final startZoom = _camera.zoom;
-    final startScrollY = _camera.scrollY;
-    final startPanX = _camera.panX;
-    _zoomAnimController?.dispose();
-    _zoomAnimController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 160),
-    );
-    final curve = CurvedAnimation(parent: _zoomAnimController!, curve: Curves.easeOutCubic);
-    curve.addListener(() {
-      final t = curve.value;
-      _camera.update(
-        zoom: ui.lerpDouble(startZoom, targetZoom, t)!,
-        scrollY: ui.lerpDouble(startScrollY, targetScrollY, t)!,
-        panX: ui.lerpDouble(startPanX, targetPanX, t)!,
-      );
-    });
-    _zoomAnimController!.forward();
-  }
-
-  void _updateVisiblePageReport() {
-    if (_baseTops.isEmpty) return;
-    final probeDocY = (_camera.scrollY + _layoutViewport.height * 0.35) / _camera.zoom;
-    int lo = 0;
-    int hi = _baseTops.length - 1;
-    while (lo < hi) {
-      final mid = (lo + hi + 1) >> 1;
-      if (_baseTops[mid] <= probeDocY) {
-        lo = mid;
-      } else {
-        hi = mid - 1;
-      }
-    }
-    if (lo != _reportedPage) {
-      _reportedPage = lo;
-      widget.onPageChanged(lo);
-    }
-  }
-
-  void _onTapUp(TapUpDetails details) {
-    if (widget.mode == ReaderMode.view) {
-      if (widget.staveFocusMode && _layoutViewport.width > 0) {
-        final x = details.localPosition.dx;
-        if (x < _layoutViewport.width * 0.16) {
-          widget.onStaveEdgeStep(-1);
-          return;
-        }
-        if (x > _layoutViewport.width * 0.84) {
-          widget.onStaveEdgeStep(1);
-          return;
-        }
-      }
-      widget.onCenterTap();
-      return;
-    }
-    // In Edit or Add mode, tapping selects an existing note/accidental (or deselects empty space).
-    final hit = _screenToPage(details.localPosition);
-    if (hit != null) {
-      final (pageIdx, imgPos, imgPxPerScreenPx) = hit;
-      final hitPadImg = math.max(8.0, 18.0 * imgPxPerScreenPx);
-      final screenFracX = (details.localPosition.dx / math.max(1.0, _layoutViewport.width)).clamp(0.0, 1.0);
-      widget.onEditTap(pageIdx, imgPos, hitPadImg, screenFracX);
-    }
-  }
-
-  void _onScaleStart(ScaleStartDetails details) {
-    _stopAnimations();
-    widget.onInteractionChanged(true);
-
-    // In Add Mode, 1-finger drag draws a new bounding box; 2 fingers pan/zoom!
-    if (widget.mode == ReaderMode.add && details.pointerCount == 1) {
-      final hit = _screenToPage(details.localFocalPoint);
-      if (hit != null) {
-        final (pageIdx, imgPos, _) = hit;
-        _isDrawingBox = true;
-        _wasPinching = false;
-        _camera.updateDraw(
-          pageIndex: pageIdx,
-          startImg: imgPos,
-          endImg: imgPos,
-          fingerScreen: details.localFocalPoint,
-        );
-        return;
-      }
-    }
-
-    _isDrawingBox = false;
-    _camera.clearDraw();
-    _gestureStartZoom = _camera.zoom;
-    _wasPinching = details.pointerCount >= 2;
-    _pendingScrollSnap = !_wasPinching && widget.staveFocusMode;
-    _gestureDocAnchorX = (_camera.panX + details.localFocalPoint.dx) / _camera.zoom;
-    _gestureDocAnchorY = (_camera.scrollY + details.localFocalPoint.dy) / _camera.zoom;
-  }
-
-  void _onScaleUpdate(ScaleUpdateDetails details) {
-    // If a 2nd finger lands while drawing, cancel the box and switch to pinch-zoom seamlessly.
-    if (_isDrawingBox && details.pointerCount >= 2) {
-      _isDrawingBox = false;
-      _camera.clearDraw();
-      _gestureStartZoom = _camera.zoom;
-      _wasPinching = true;
-      _gestureDocAnchorX = (_camera.panX + details.localFocalPoint.dx) / _camera.zoom;
-      _gestureDocAnchorY = (_camera.scrollY + details.localFocalPoint.dy) / _camera.zoom;
-      return;
-    }
-
-    if (_isDrawingBox && _camera.drawPageIndex != null) {
-      final endImg = _screenToSpecificPage(_camera.drawPageIndex!, details.localFocalPoint);
-      _camera.updateDraw(
-        pageIndex: _camera.drawPageIndex,
-        startImg: _camera.drawStartImg,
-        endImg: endImg,
-        fingerScreen: details.localFocalPoint,
-      );
-      return;
-    }
-
-    if (details.pointerCount >= 2) {
-      _wasPinching = true;
-      _pendingScrollSnap = false;
-    }
-    final nextZoom = (_gestureStartZoom * details.scale).clamp(_minZoom, _maxZoom);
-    final nextPanX =
-        (_gestureDocAnchorX * nextZoom - details.localFocalPoint.dx).clamp(0.0, _maxPanX(nextZoom));
-    final nextScrollY =
-        (_gestureDocAnchorY * nextZoom - details.localFocalPoint.dy).clamp(0.0, _maxScrollY(nextZoom));
-
-    _camera.update(zoom: nextZoom, scrollY: nextScrollY, panX: nextPanX);
-    _updateVisiblePageReport();
-  }
-
-  void _onScaleEnd(ScaleEndDetails details) {
-    if (_isDrawingBox) {
-      _isDrawingBox = false;
-      final pIdx = _camera.drawPageIndex;
-      final s = _camera.drawStartImg;
-      final e = _camera.drawEndImg;
-      final finger = _camera.drawFingerScreen;
-      _camera.clearDraw();
-      widget.onInteractionChanged(false);
-      if (pIdx != null && s != null && e != null) {
-        final rect = Rect.fromPoints(s, e);
-        if (rect.width >= 4 && rect.height >= 4) {
-          final fracX = finger != null
-              ? (finger.dx / math.max(1.0, _layoutViewport.width)).clamp(0.0, 1.0)
-              : 0.5;
-          widget.onAddBoxDrawn(pIdx, rect, fracX);
-        }
-      }
-      return;
-    }
-
-    if (_wasPinching) {
-      _wasPinching = false;
-      _pendingScrollSnap = false;
-      widget.onInteractionChanged(false);
-      return;
-    }
-    final vy = details.velocity.pixelsPerSecond.dy;
-    if (widget.staveFocusMode) {
-      // In Stave-Snap mode: no scroll inertia — snap immediately on finger lift.
-      // A quick flick steps directly to the next/previous stave; a slow drag snaps to closest.
-      _pendingScrollSnap = false;
-      widget.onInteractionChanged(false);
-      if (vy < -280) {
-        widget.onStaveEdgeStep(1);
-      } else if (vy > 280) {
-        widget.onStaveEdgeStep(-1);
-      } else {
-        widget.onScrollSettled();
-      }
-      return;
-    }
-
-    if (vy.abs() > 100) {
-      final sim = FrictionSimulation(0.06, _camera.scrollY, -vy);
-      _flingController.animateWith(sim);
-    } else {
-      widget.onInteractionChanged(false);
-      if (_pendingScrollSnap) {
-        _pendingScrollSnap = false;
-        widget.onScrollSettled();
-      }
-    }
-  }
-
-  void _onDoubleTap() {
-    if (widget.mode == ReaderMode.add) return;
-    _stopAnimations();
-    final tap = _doubleTapPos ?? Offset(_layoutViewport.width / 2, _layoutViewport.height / 2);
-    final startZoom = _camera.zoom;
-    final startPanX = _camera.panX;
-    final startScrollY = _camera.scrollY;
-    final docX = (startPanX + tap.dx) / startZoom;
-    final docY = (startScrollY + tap.dy) / startZoom;
-
-    final targetZoom = startZoom > 1.25 ? 1.0 : 2.2;
-    final targetPanX = (docX * targetZoom - tap.dx).clamp(0.0, _maxPanX(targetZoom));
-    final targetScrollY = (docY * targetZoom - tap.dy).clamp(0.0, _maxScrollY(targetZoom));
-
-    _zoomAnimController?.dispose();
-    _zoomAnimController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 220),
-    );
-    final curve = CurvedAnimation(parent: _zoomAnimController!, curve: Curves.easeOutCubic);
-    curve.addListener(() {
-      final t = curve.value;
-      _camera.update(
-        zoom: ui.lerpDouble(startZoom, targetZoom, t)!,
-        scrollY: ui.lerpDouble(startScrollY, targetScrollY, t)!,
-        panX: ui.lerpDouble(startPanX, targetPanX, t)!,
-      );
-      _updateVisiblePageReport();
-    });
-    _zoomAnimController!.forward();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final viewport = constraints.biggest;
-        if (viewport.isEmpty) return const SizedBox.shrink();
-        _ensureLayout(viewport);
-
-        return Listener(
-          onPointerSignal: (event) {
-            if (event is PointerScrollEvent) {
-              _stopAnimations();
-              final z = _camera.zoom;
-              final nextY = (_camera.scrollY + event.scrollDelta.dy).clamp(0.0, _maxScrollY(z));
-              _camera.update(zoom: z, scrollY: nextY, panX: _camera.panX);
-              _updateVisiblePageReport();
-            }
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTapUp: _onTapUp,
-            onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
-            onDoubleTap: _onDoubleTap,
-            onScaleStart: _onScaleStart,
-            onScaleUpdate: _onScaleUpdate,
-            onScaleEnd: _onScaleEnd,
-            child: ClipRect(
-              child: CustomPaint(
-                size: viewport,
-                isComplex: true,
-                willChange: true,
-                painter: _ContinuousSheetCanvasPainter(
-                  camera: _camera,
-                  imageVersion: widget.imageVersion,
-                  baseTops: _baseTops,
-                  baseHeights: _baseHeights,
-                  normCropRects: _normCropRects,
-                  nativeWidths: _nativeWidths,
-                  nativeHeights: _nativeHeights,
-                  activeFocusArea: widget.activeFocusArea,
-                  selectedPageIndex: widget.selectedPageIndex,
-                  selectedFeature: widget.selectedFeature,
-                  imageForPage: widget.imageForPage,
-                  requestPage: widget.requestPage,
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-/// Direct GPU canvas painter drawing visible pre-baked pages, Edit Mode selection box/crosshair,
-/// Add Mode live drag box, and the 3× finger-offset circular magnifier loupe at 60–120 FPS.
-class _ContinuousSheetCanvasPainter extends CustomPainter {
-  final _ViewportCamera camera;
-  final ValueListenable<int> imageVersion;
-  final List<double> baseTops;
-  final List<double> baseHeights;
-  final List<Rect> normCropRects;
-  final List<double> nativeWidths;
-  final List<double> nativeHeights;
-  final StaveFocusArea? activeFocusArea;
-  final int? selectedPageIndex;
-  final CmusicFeature? selectedFeature;
-  final ui.Image? Function(int pageIndex) imageForPage;
-  final void Function(int pageIndex) requestPage;
-
-  static final Paint _imgPaint = Paint()..filterQuality = FilterQuality.low;
-  static final Paint _loupeImgPaint = Paint()..filterQuality = FilterQuality.medium;
-  static final Paint _placeholderPaint = Paint()..color = const Color(0xFF1F2329);
-
-  _ContinuousSheetCanvasPainter({
-    required this.camera,
-    required this.imageVersion,
-    required this.baseTops,
-    required this.baseHeights,
-    required this.normCropRects,
-    required this.nativeWidths,
-    required this.nativeHeights,
-    required this.activeFocusArea,
-    required this.selectedPageIndex,
-    required this.selectedFeature,
-    required this.imageForPage,
-    required this.requestPage,
-  }) : super(repaint: Listenable.merge([camera, imageVersion]));
-
-  /// Map a native page-image point to viewport screen coordinates.
-  Offset _pageToScreen(int i, Offset imgPt, Size viewport) {
-    final z = camera.zoom;
-    final scaledW = viewport.width * z;
-    final norm = normCropRects[i];
-    final nw = nativeWidths[i];
-    final nh = nativeHeights[i];
-    final fx = ((imgPt.dx / nw) - norm.left) / math.max(1e-6, norm.width);
-    final fy = ((imgPt.dy / nh) - norm.top) / math.max(1e-6, norm.height);
-    final sx = fx * scaledW - camera.panX;
-    final sy = (baseTops[i] + fy * baseHeights[i]) * z - camera.scrollY;
-    return Offset(sx, sy);
-  }
-
-  Rect _pageRectToScreen(int i, Rect r, Size viewport) {
-    final tl = _pageToScreen(i, r.topLeft, viewport);
-    final br = _pageToScreen(i, r.bottomRight, viewport);
-    return Rect.fromPoints(tl, br);
-  }
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final n = baseTops.length;
-    if (n == 0 || size.isEmpty) return;
-
-    final zoom = camera.zoom;
-    final scrollY = camera.scrollY;
-    final panX = camera.panX;
-    final scaledWidth = size.width * zoom;
-
-    final minDocY = scrollY / zoom;
-    int lo = 0;
-    int hi = n - 1;
-    while (lo < hi) {
-      final mid = (lo + hi) >> 1;
-      if (baseTops[mid] + baseHeights[mid] < minDocY) {
-        lo = mid + 1;
-      } else {
-        hi = mid;
-      }
-    }
-
-    for (var i = lo; i < n; i++) {
-      final top = baseTops[i] * zoom - scrollY;
-      if (top > size.height) break;
-      final height = baseHeights[i] * zoom;
-      if (top + height < 0) continue;
-
-      final dst = Rect.fromLTWH(-panX, top, scaledWidth, height);
-      final img = imageForPage(i);
-      if (img == null) {
-        canvas.drawRect(dst, _placeholderPaint);
-        requestPage(i);
-      } else {
-        final norm = normCropRects[i];
-        final iw = img.width.toDouble();
-        final ih = img.height.toDouble();
-        final src = Rect.fromLTRB(norm.left * iw, norm.top * ih, norm.right * iw, norm.bottom * ih);
-        canvas.drawImageRect(img, src, dst, _imgPaint);
-      }
-
-      // Draw Edit Mode selection highlight & center crosshair
-      if (selectedPageIndex == i && selectedFeature != null) {
-        final feat = selectedFeature!;
-        final screenRect = _pageRectToScreen(i, feat.rect, size);
-        final centerPt = _pageToScreen(i, feat.center.toOffset(), size);
-
-        final fillPaint = Paint()..color = const Color(0x2200E5FF);
-        final borderPaint = Paint()
-          ..color = const Color(0xFF00E5FF)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.2;
-        canvas.drawRect(screenRect, fillPaint);
-        canvas.drawRect(screenRect.inflate(1.5), borderPaint);
-
-        final crossPaint = Paint()
-          ..color = const Color(0xFFFF4081)
-          ..strokeWidth = 2.0;
-        const arm = 8.0;
-        canvas.drawLine(
-          Offset(centerPt.dx - arm, centerPt.dy),
-          Offset(centerPt.dx + arm, centerPt.dy),
-          crossPaint,
-        );
-        canvas.drawLine(
-          Offset(centerPt.dx, centerPt.dy - arm),
-          Offset(centerPt.dx, centerPt.dy + arm),
-          crossPaint,
-        );
-      }
-
-      // Draw Add Mode live bounding box
-      if (camera.drawPageIndex == i &&
-          camera.drawStartImg != null &&
-          camera.drawEndImg != null) {
-        final dragRect = _pageRectToScreen(
-          i,
-          Rect.fromPoints(camera.drawStartImg!, camera.drawEndImg!),
-          size,
-        );
-        canvas.drawRect(dragRect, Paint()..color = const Color(0x2800E676));
-        canvas.drawRect(
-          dragRect,
-          Paint()
-            ..color = const Color(0xFF00E676)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 2.2,
-        );
-      }
-    }
-
-    // Draw 3x finger-offset circular magnifier loupe while dragging in Add Mode
-    if (camera.drawPageIndex != null &&
-        camera.drawStartImg != null &&
-        camera.drawEndImg != null &&
-        camera.drawFingerScreen != null) {
-      _paintMagnifierLoupe(
-        canvas,
-        size,
-        camera.drawPageIndex!,
-        camera.drawStartImg!,
-        camera.drawEndImg!,
-        camera.drawFingerScreen!,
-      );
-    }
-  }
-
-  void _paintMagnifierLoupe(
-    Canvas canvas,
-    Size viewport,
-    int pageIndex,
-    Offset startImg,
-    Offset endImg,
-    Offset fingerScreen,
-  ) {
-    final img = imageForPage(pageIndex);
-    if (img == null) return;
-
-    const radius = 62.0;
-    const loupeZoom = 3.0;
-
-    // Float 95px above the fingertip; if too close to top edge, place below/beside finger.
-    double cx = fingerScreen.dx.clamp(radius + 10, viewport.width - radius - 10);
-    double cy = fingerScreen.dy - 95.0;
-    if (cy < radius + 10) {
-      cy = (fingerScreen.dy + 95.0).clamp(radius + 10, viewport.height - radius - 10);
-    }
-    final loupeCenter = Offset(cx, cy);
-    final loupeRect = Rect.fromCircle(center: loupeCenter, radius: radius);
-
-    // Map native image coordinates to actual decoded/baked image pixel space.
-    final sx = img.width / math.max(1.0, nativeWidths[pageIndex]);
-    final sy = img.height / math.max(1.0, nativeHeights[pageIndex]);
-    final imgPxPerScreenPx =
-        (normCropRects[pageIndex].width * nativeWidths[pageIndex]) /
-        math.max(1.0, viewport.width * camera.zoom);
-    final halfSrcNative = (radius / loupeZoom) * imgPxPerScreenPx;
-
-    final srcNative = Rect.fromCenter(
-      center: endImg,
-      width: halfSrcNative * 2,
-      height: halfSrcNative * 2,
-    );
-    final srcImg = Rect.fromLTRB(
-      srcNative.left * sx,
-      srcNative.top * sy,
-      srcNative.right * sx,
-      srcNative.bottom * sy,
-    );
-
-    // Shadow behind loupe
-    canvas.drawCircle(
-      loupeCenter.translate(0, 3),
-      radius,
-      Paint()
-        ..color = Colors.black54
-        ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 8),
-    );
-
-    canvas.save();
-    canvas.clipPath(Path()..addOval(loupeRect));
-    canvas.drawRect(loupeRect, Paint()..color = Colors.white);
-    canvas.drawImageRect(img, srcImg, loupeRect, _loupeImgPaint);
-
-    // Draw live drag box inside the magnified loupe
-    final scaleToLoupe = (radius * 2) / math.max(1e-6, srcNative.width);
-    final boxNative = Rect.fromPoints(startImg, endImg);
-    final boxInLoupe = Rect.fromLTRB(
-      loupeRect.left + (boxNative.left - srcNative.left) * scaleToLoupe,
-      loupeRect.top + (boxNative.top - srcNative.top) * scaleToLoupe,
-      loupeRect.left + (boxNative.right - srcNative.left) * scaleToLoupe,
-      loupeRect.top + (boxNative.bottom - srcNative.top) * scaleToLoupe,
-    );
-    canvas.drawRect(boxInLoupe, Paint()..color = const Color(0x2800E676));
-    canvas.drawRect(
-      boxInLoupe,
-      Paint()
-        ..color = const Color(0xFF00E676)
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.0,
-    );
-
-    // Center crosshair at exact active corner
-    final crossPaint = Paint()
-      ..color = const Color(0xFFFF4081)
-      ..strokeWidth = 1.5;
-    canvas.drawLine(
-      Offset(loupeCenter.dx - 10, loupeCenter.dy),
-      Offset(loupeCenter.dx + 10, loupeCenter.dy),
-      crossPaint,
-    );
-    canvas.drawLine(
-      Offset(loupeCenter.dx, loupeCenter.dy - 10),
-      Offset(loupeCenter.dx, loupeCenter.dy + 10),
-      crossPaint,
-    );
-    canvas.restore();
-
-    // Crisp rim
-    canvas.drawCircle(
-      loupeCenter,
-      radius,
-      Paint()
-        ..color = Colors.white
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 2.5,
-    );
-  }
-
-  @override
-  bool shouldRepaint(covariant _ContinuousSheetCanvasPainter oldDelegate) {
-    return oldDelegate.baseTops != baseTops ||
-        oldDelegate.baseHeights != baseHeights ||
-        oldDelegate.normCropRects != normCropRects ||
-        oldDelegate.activeFocusArea != activeFocusArea ||
-        oldDelegate.selectedPageIndex != selectedPageIndex ||
-        oldDelegate.selectedFeature != selectedFeature;
-  }
-}
-
-/// Interactive single sheet page for Horizontal Page-Flip mode (with Edit/Add support).
-class _HorizontalSheetPage extends StatefulWidget {
-  final int pageIndex;
-  final CmusicPage pageData;
-  final ui.Image? image;
-  final ReaderMode mode;
-  final bool autoCenter;
-  final CmusicFeature? selectedFeature;
-  final VoidCallback onCenterTap;
-  final VoidCallback onLeftEdgeTap;
-  final VoidCallback onRightEdgeTap;
-  final void Function(int pageIndex, Offset imgPos, double hitPadImg, double screenFracX) onEditTap;
-  final void Function(int pageIndex, Rect imgRect, double screenFracX) onAddBoxDrawn;
-
-  const _HorizontalSheetPage({
-    super.key,
-    required this.pageIndex,
-    required this.pageData,
-    required this.image,
-    required this.mode,
-    required this.autoCenter,
-    required this.selectedFeature,
-    required this.onCenterTap,
-    required this.onLeftEdgeTap,
-    required this.onRightEdgeTap,
-    required this.onEditTap,
-    required this.onAddBoxDrawn,
-  });
-
-  @override
-  State<_HorizontalSheetPage> createState() => _HorizontalSheetPageState();
-}
-
-class _HorizontalSheetPageState extends State<_HorizontalSheetPage> {
-  final TransformationController _transformController = TransformationController();
-  Offset? _doubleTapDownPos;
-  Offset? _addStartImg;
-  Offset? _addEndImg;
-
-  @override
-  void dispose() {
-    _transformController.dispose();
-    super.dispose();
-  }
-
-  Rect _nativeCropRect(ui.Image image) {
-    final nativeW = widget.pageData.width > 0 ? widget.pageData.width.toDouble() : image.width.toDouble();
-    final nativeH = widget.pageData.height > 0 ? widget.pageData.height.toDouble() : image.height.toDouble();
-    if (!widget.autoCenter) return Rect.fromLTWH(0, 0, nativeW, nativeH);
-    final bounds = MusicHorizontalBounds.fromPage(
-      widget.pageData,
-      imageWidth: nativeW,
-      imageHeight: nativeH,
-    );
-    return bounds.isTight
-        ? Rect.fromLTRB(bounds.left, 0, bounds.right, nativeH)
-        : Rect.fromLTWH(0, 0, nativeW, nativeH);
-  }
-
-  (Offset, double)? _viewportToNativeImg(Offset localPos, Size viewport, ui.Image image) {
-    final crop = _nativeCropRect(image);
-    final scenePt = _transformController.toScene(localPos);
-    final fitScale = math.min(viewport.width / crop.width, viewport.height / crop.height);
-    final renderedW = crop.width * fitScale;
-    final renderedH = crop.height * fitScale;
-    final offX = (viewport.width - renderedW) / 2.0;
-    final offY = (viewport.height - renderedH) / 2.0;
-    final rx = (scenePt.dx - offX) / fitScale;
-    final ry = (scenePt.dy - offY) / fitScale;
-    if (rx < 0 || ry < 0 || rx > crop.width || ry > crop.height) return null;
-    final zoom = _transformController.value.getMaxScaleOnAxis();
-    final imgPxPerScreenPx = 1.0 / math.max(1e-4, fitScale * zoom);
-    return (Offset(crop.left + rx, crop.top + ry), imgPxPerScreenPx);
-  }
-
-  void _handleDoubleTap(Size viewport) {
-    if (widget.mode == ReaderMode.add) return;
-    final currentScale = _transformController.value.getMaxScaleOnAxis();
-    if (currentScale > 1.25) {
-      _transformController.value = Matrix4.identity();
-      return;
-    }
-    final tap = _doubleTapDownPos ?? Offset(viewport.width / 2, viewport.height / 2);
-    const targetScale = 2.4;
-    final tx = (viewport.width / 2 - tap.dx * targetScale)
-        .clamp(viewport.width - viewport.width * targetScale, 0.0);
-    final ty = (viewport.height / 2 - tap.dy * targetScale)
-        .clamp(viewport.height - viewport.height * targetScale, 0.0);
-    _transformController.value = Matrix4.identity()
-      ..translateByDouble(tx, ty, 0, 1)
-      ..scaleByDouble(targetScale, targetScale, 1, 1);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final image = widget.image;
-    if (image == null) {
-      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
-    }
-    final nativeW = widget.pageData.width > 0 ? widget.pageData.width.toDouble() : image.width.toDouble();
-    final nativeH = widget.pageData.height > 0 ? widget.pageData.height.toDouble() : image.height.toDouble();
-    final cropNative = _nativeCropRect(image);
-    final sx = image.width / nativeW;
-    final sy = image.height / nativeH;
-    final srcImg = Rect.fromLTRB(
-      cropNative.left * sx,
-      cropNative.top * sy,
-      cropNative.right * sx,
-      cropNative.bottom * sy,
-    );
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final viewport = constraints.biggest;
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onDoubleTapDown: (d) => _doubleTapDownPos = d.localPosition,
-          onDoubleTap: () => _handleDoubleTap(viewport),
-          onPanStart: widget.mode == ReaderMode.add
-              ? (d) {
-                  final mapped = _viewportToNativeImg(d.localPosition, viewport, image);
-                  if (mapped != null) {
-                    setState(() {
-                      _addStartImg = mapped.$1;
-                      _addEndImg = mapped.$1;
-                    });
-                  }
-                }
-              : null,
-          onPanUpdate: widget.mode == ReaderMode.add
-              ? (d) {
-                  final mapped = _viewportToNativeImg(d.localPosition, viewport, image);
-                  if (mapped != null && _addStartImg != null) {
-                    setState(() => _addEndImg = mapped.$1);
-                  }
-                }
-              : null,
-          onPanEnd: widget.mode == ReaderMode.add
-              ? (_) {
-                  final s = _addStartImg;
-                  final e = _addEndImg;
-                  setState(() {
-                    _addStartImg = null;
-                    _addEndImg = null;
-                  });
-                  if (s != null && e != null) {
-                    final r = Rect.fromPoints(s, e);
-                    if (r.width >= 4 && r.height >= 4) {
-                      final fracX = ((r.center.dx - cropNative.left) / math.max(1.0, cropNative.width))
-                          .clamp(0.0, 1.0);
-                      widget.onAddBoxDrawn(widget.pageIndex, r, fracX);
-                    }
-                  }
-                }
-              : null,
-          onTapUp: (details) {
-            if (widget.mode != ReaderMode.view) {
-              final mapped = _viewportToNativeImg(details.localPosition, viewport, image);
-              if (mapped != null) {
-                final fracX = (details.localPosition.dx / math.max(1.0, viewport.width)).clamp(0.0, 1.0);
-                widget.onEditTap(
-                  widget.pageIndex,
-                  mapped.$1,
-                  math.max(8.0, 18.0 * mapped.$2),
-                  fracX,
-                );
-              }
-              return;
-            }
-            final x = details.localPosition.dx;
-            final nearFit = _transformController.value.getMaxScaleOnAxis() <= 1.15;
-            if (nearFit && x < viewport.width * 0.14) {
-              widget.onLeftEdgeTap();
-            } else if (nearFit && x > viewport.width * 0.86) {
-              widget.onRightEdgeTap();
-            } else {
-              widget.onCenterTap();
-            }
-          },
-          child: InteractiveViewer(
-            transformationController: _transformController,
-            panEnabled: widget.mode != ReaderMode.add,
-            minScale: 1.0,
-            maxScale: 6.0,
-            child: SizedBox(
-              width: viewport.width,
-              height: viewport.height,
-              child: FittedBox(
-                fit: BoxFit.contain,
-                child: SizedBox(
-                  width: cropNative.width,
-                  height: cropNative.height,
-                  child: CustomPaint(
-                    isComplex: true,
-                    painter: _HorizontalPageOverlayPainter(
-                      image: image,
-                      sourceRect: srcImg,
-                      cropNative: cropNative,
-                      selectedFeature: widget.selectedFeature,
-                      addRectNative: (_addStartImg != null && _addEndImg != null)
-                          ? Rect.fromPoints(_addStartImg!, _addEndImg!)
-                          : null,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
-      },
-    );
-  }
-}
-
-class _HorizontalPageOverlayPainter extends CustomPainter {
-  final ui.Image image;
-  final Rect sourceRect;
-  final Rect cropNative;
-  final CmusicFeature? selectedFeature;
-  final Rect? addRectNative;
-
-  _HorizontalPageOverlayPainter({
-    required this.image,
-    required this.sourceRect,
-    required this.cropNative,
-    required this.selectedFeature,
-    required this.addRectNative,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (size.isEmpty || sourceRect.isEmpty) return;
-    canvas.drawImageRect(image, sourceRect, Offset.zero & size, Paint()..filterQuality = FilterQuality.low);
-
-    if (selectedFeature != null) {
-      final f = selectedFeature!;
-      final r = f.rect.shift(Offset(-cropNative.left, -cropNative.top));
-      final c = f.center.toOffset() - Offset(cropNative.left, cropNative.top);
-      canvas.drawRect(r, Paint()..color = const Color(0x2200E5FF));
-      canvas.drawRect(
-        r.inflate(2.0),
-        Paint()
-          ..color = const Color(0xFF00E5FF)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 3.0,
-      );
-      final crossPaint = Paint()
-        ..color = const Color(0xFFFF4081)
-        ..strokeWidth = 2.5;
-      canvas.drawLine(Offset(c.dx - 12, c.dy), Offset(c.dx + 12, c.dy), crossPaint);
-      canvas.drawLine(Offset(c.dx, c.dy - 12), Offset(c.dx, c.dy + 12), crossPaint);
-    }
-
-    if (addRectNative != null) {
-      final r = addRectNative!.shift(Offset(-cropNative.left, -cropNative.top));
-      canvas.drawRect(r, Paint()..color = const Color(0x2800E676));
-      canvas.drawRect(
-        r,
-        Paint()
-          ..color = const Color(0xFF00E676)
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 3.0,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _HorizontalPageOverlayPainter oldDelegate) {
-    return oldDelegate.image != image ||
-        oldDelegate.sourceRect != sourceRect ||
-        oldDelegate.selectedFeature != selectedFeature ||
-        oldDelegate.addRectNative != addRectNative;
-  }
-}

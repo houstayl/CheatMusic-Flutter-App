@@ -1,0 +1,70 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'settings_service.dart';
+
+/// Bundled public-domain starter `.cmusic` scores installed on first launch so new users
+/// can explore colored notes, Horizontal Scroll, and live score tracking immediately.
+class StarterScoresService {
+  static const String _kSeededKey = 'starter_scores_seeded_v1';
+
+  static const List<String> starterAssetPaths = [
+    'assets/starter_scores/Bach - Two-Part Invention No. 1 in C major, BWV 772.cmusic',
+    'assets/starter_scores/Bach - Two-Part Invention No. 8 in F major, BWV 779.cmusic',
+  ];
+
+  /// Copy all bundled starter `.cmusic` files into [targetDir] if not already present.
+  /// Returns the list of file paths present in [targetDir] after installation.
+  static Future<List<String>> installIntoDirectory(
+    Directory targetDir, {
+    AssetBundle? bundle,
+  }) async {
+    final assetBundle = bundle ?? rootBundle;
+    if (!await targetDir.exists()) {
+      await targetDir.create(recursive: true);
+    }
+
+    final installed = <String>[];
+    for (final assetPath in starterAssetPaths) {
+      final fileName = p.basename(assetPath);
+      final outFile = File(p.join(targetDir.path, fileName));
+      if (!await outFile.exists()) {
+        final data = await assetBundle.load(assetPath);
+        final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
+        await outFile.writeAsBytes(bytes, flush: true);
+      }
+      installed.add(outFile.path);
+    }
+    return installed;
+  }
+
+  /// Seed starter `.cmusic` scores once on first launch and register the Starter Scores folder
+  /// in [settings] when no library folder has been configured yet.
+  static Future<String?> ensureInstalled(
+    AppSettings settings, {
+    bool force = false,
+  }) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final alreadySeeded = prefs.getBool(_kSeededKey) ?? false;
+      if (alreadySeeded && !force) return null;
+
+      final docsDir = await getApplicationDocumentsDirectory();
+      final starterDir = Directory(p.join(docsDir.path, 'Starter Scores'));
+      final files = await installIntoDirectory(starterDir);
+      if (files.isEmpty) return null;
+
+      await prefs.setBool(_kSeededKey, true);
+      if (settings.rootDirectories.isEmpty || force) {
+        await settings.addRootDirectory(starterDir.path);
+      }
+      return starterDir.path;
+    } catch (_) {
+      return null;
+    }
+  }
+}

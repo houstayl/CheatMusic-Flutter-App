@@ -19,6 +19,7 @@ class AppSettings extends ChangeNotifier {
   static const _kHorizontalStaveStrip = 'horizontal_stave_strip';
   static const _kStaveVerticalPadding = 'stave_vertical_padding';
   static const _kShowPlayedNoteBoxes = 'show_played_note_boxes';
+  static const _kShowPlayheadCursor = 'show_playhead_cursor';
   static const _kLimitRecoveryToScreen = 'limit_recovery_to_screen';
   static const _kTwoPageSpread = 'two_page_spread_tablet';
   static const _kSavedPracticeSections = 'saved_practice_sections_v1';
@@ -37,7 +38,8 @@ class AppSettings extends ChangeNotifier {
   bool _horizontalStaveStrip = false;
   double _staveVerticalPadding = 0.35;
   bool _showPlayedNoteBoxes = true;
-  bool _limitRecoveryToScreen = false;
+  bool _showPlayheadCursor = true;
+  bool _limitRecoveryToScreen = true;
   bool _twoPageSpreadOnTablet = true;
   Map<String, List<PracticeSection>> _savedPracticeSections = {};
 
@@ -53,6 +55,7 @@ class AppSettings extends ChangeNotifier {
   bool get horizontalStaveStrip => _horizontalStaveStrip;
   double get staveVerticalPadding => _staveVerticalPadding;
   bool get showPlayedNoteBoxes => _showPlayedNoteBoxes;
+  bool get showPlayheadCursor => _showPlayheadCursor;
   bool get limitRecoveryToScreen => _limitRecoveryToScreen;
   bool get twoPageSpreadOnTablet => _twoPageSpreadOnTablet;
 
@@ -95,7 +98,8 @@ class AppSettings extends ChangeNotifier {
     _horizontalStaveStrip = _prefs!.getBool(_kHorizontalStaveStrip) ?? false;
     _staveVerticalPadding = (_prefs!.getDouble(_kStaveVerticalPadding) ?? 0.35).clamp(0.0, 1.0);
     _showPlayedNoteBoxes = _prefs!.getBool(_kShowPlayedNoteBoxes) ?? true;
-    _limitRecoveryToScreen = _prefs!.getBool(_kLimitRecoveryToScreen) ?? false;
+    _showPlayheadCursor = _prefs!.getBool(_kShowPlayheadCursor) ?? true;
+    _limitRecoveryToScreen = _prefs!.getBool(_kLimitRecoveryToScreen) ?? true;
     _twoPageSpreadOnTablet = _prefs!.getBool(_kTwoPageSpread) ?? true;
 
     final rawCustom = _prefs!.getString(_kCustomColors);
@@ -230,6 +234,13 @@ class AppSettings extends ChangeNotifier {
     if (_showPlayedNoteBoxes == enabled) return;
     _showPlayedNoteBoxes = enabled;
     await _prefs?.setBool(_kShowPlayedNoteBoxes, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setShowPlayheadCursor(bool enabled) async {
+    if (_showPlayheadCursor == enabled) return;
+    _showPlayheadCursor = enabled;
+    await _prefs?.setBool(_kShowPlayheadCursor, enabled);
     notifyListeners();
   }
 

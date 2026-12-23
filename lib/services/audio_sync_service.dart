@@ -26,13 +26,15 @@ class AudioSyncKeyframe {
   });
 }
 
-/// Pure-Dart offline audio-to-score aligner using exact-MIDI pitch detection and
-/// rhythm-free sequence alignment (safe to run inside a background Isolate).
+/// Pure-Dart offline audio-to-score aligner that runs the exact same live note-tracking
+/// pipeline ([MidiNoteDetector] + causal [SequenceScoreFollower]) as microphone following
+/// (safe to run inside a background Isolate).
 class AudioScoreAligner {
   static const int hopSamples = 1024;
   static const int sampleRate = MidiNoteDetector.sampleRate; // 22050 Hz
 
-  /// Align raw 22050 Hz 16-bit mono little-endian PCM bytes to [timeline].
+  /// Align raw 22050 Hz 16-bit mono little-endian PCM bytes to [timeline] by listening
+  /// hop-by-hop with [MidiNoteDetector] and [SequenceScoreFollower].
   static List<AudioSyncKeyframe> alignPcmBytesToScore(
     Uint8List pcmBytes,
     List<ScoreBeatEvent> timeline,
@@ -78,61 +80,139 @@ class AudioScoreAligner {
     );
   }
 
-  /// Build a clean, strictly monotonic, start-to-end keyframe list from raw alignment hits.
+  /// Build a clean, monotonic, start-to-end keyframe list from raw live-tracking anchors.
+  ///
+  /// Uses a 5-point median despike + Pool-Adjacent-Violators (isotonic regression) so a
+  /// brief isolated pitch glitch never discards valid subsequent note matches, while
+  /// preserving leading and trailing silence cleanly.
   static List<AudioSyncKeyframe> buildSmoothKeyframes({
     required List<AudioSyncKeyframe> rawAnchors,
     required int eventCount,
     required int durationMs,
+    bool extrapolateToEnd = true,
   }) {
     if (eventCount <= 0) return const [];
     final lastEv = eventCount - 1;
     final safeDuration = math.max(500, durationMs);
 
-    // If audio is non-piano or too few beats matched, fall back cleanly to smooth linear scroll.
-    if (rawAnchors.length < 3) {
+    final valid = rawAnchors
+        .where((k) => k.timeMs >= 0 && k.timeMs <= safeDuration)
+        .toList();
+
+    // If audio is non-piano or too few beats matched, fall back cleanly.
+    if (valid.length < 3) {
+      if (!extrapolateToEnd && valid.isNotEmpty) {
+        final firstEv = valid.first.eventIndex.clamp(0, lastEv);
+        final endEv = valid.last.eventIndex.clamp(firstEv, lastEv);
+        return [
+          AudioSyncKeyframe(timeMs: 0, eventIndex: firstEv),
+          AudioSyncKeyframe(timeMs: safeDuration, eventIndex: endEv),
+        ];
+      }
       return [
         const AudioSyncKeyframe(timeMs: 0, eventIndex: 0),
         AudioSyncKeyframe(timeMs: safeDuration, eventIndex: lastEv),
       ];
     }
 
-    // Keep monotonically increasing (timeMs, eventIndex) keyframes to avoid jarring reverse snaps
-    // unless a genuine large jump occurred, and deduplicate same-timestamp/same-event entries.
-    final filtered = <AudioSyncKeyframe>[];
-    for (final k in rawAnchors) {
-      if (k.timeMs < 0 || k.timeMs > safeDuration) continue;
-      if (filtered.isEmpty) {
-        filtered.add(k);
-        continue;
+    // 1. Symmetric 5-point median filter on eventIndex to reject isolated 1-2 note forward/back spikes
+    //    without biasing the opening or closing anchor.
+    final despiked = <AudioSyncKeyframe>[];
+    for (var i = 0; i < valid.length; i++) {
+      final r = math.min(2, math.min(i, valid.length - 1 - i));
+      final lo = i - r;
+      final hi = i + r;
+      final win = <int>[];
+      for (var k = lo; k <= hi; k++) {
+        win.add(valid[k].eventIndex);
       }
-      final prev = filtered.last;
-      if (k.eventIndex > prev.eventIndex && k.timeMs > prev.timeMs) {
-        filtered.add(k);
-      } else if (k.eventIndex == prev.eventIndex && k.timeMs > prev.timeMs) {
-        // Keep earliest time for a given beat so playhead arrives on time.
-        continue;
+      win.sort();
+      despiked.add(
+        AudioSyncKeyframe(
+          timeMs: valid[i].timeMs,
+          eventIndex: win[win.length ~/ 2],
+        ),
+      );
+    }
+
+    // 2. Pool-Adjacent-Violators (isotonic regression) to enforce non-decreasing eventIndex
+    //    without letting a single early glitch poison all subsequent matches.
+    final blocks = <(double sumVal, int count, List<int> times)>[];
+    for (final k in despiked) {
+      blocks.add((k.eventIndex.toDouble(), 1, [k.timeMs]));
+      while (blocks.length >= 2) {
+        final b2 = blocks[blocks.length - 1];
+        final b1 = blocks[blocks.length - 2];
+        if (b1.$1 / b1.$2 > b2.$1 / b2.$2) {
+          blocks.removeLast();
+          blocks[blocks.length - 1] = (
+            b1.$1 + b2.$1,
+            b1.$2 + b2.$2,
+            [...b1.$3, ...b2.$3],
+          );
+        } else {
+          break;
+        }
       }
     }
 
-    if (filtered.length < 2) {
+    final mono = <AudioSyncKeyframe>[];
+    for (final b in blocks) {
+      final ev = (b.$1 / b.$2).round().clamp(0, lastEv);
+      final midTime = b.$3[b.$3.length ~/ 2];
+      if (mono.isEmpty) {
+        mono.add(AudioSyncKeyframe(timeMs: midTime, eventIndex: ev));
+      } else if (ev > mono.last.eventIndex && midTime > mono.last.timeMs) {
+        mono.add(AudioSyncKeyframe(timeMs: midTime, eventIndex: ev));
+      }
+    }
+
+    if (mono.length < 2) {
+      if (!extrapolateToEnd && mono.isNotEmpty) {
+        final holdEv = mono.first.eventIndex.clamp(0, lastEv);
+        return [
+          AudioSyncKeyframe(timeMs: 0, eventIndex: holdEv),
+          AudioSyncKeyframe(timeMs: safeDuration, eventIndex: holdEv),
+        ];
+      }
       return [
         const AudioSyncKeyframe(timeMs: 0, eventIndex: 0),
         AudioSyncKeyframe(timeMs: safeDuration, eventIndex: lastEv),
       ];
     }
 
+    // 3. Preserve leading silence (hold at opening note until first onset) and trailing silence
+    //    (for full-piece sync, finish any final unhit note at the local tracked pace, then hold).
     final result = <AudioSyncKeyframe>[];
-    if (filtered.first.timeMs > 0) {
-      result.add(const AudioSyncKeyframe(timeMs: 0, eventIndex: 0));
+    if (mono.first.timeMs > 0) {
+      result.add(AudioSyncKeyframe(timeMs: 0, eventIndex: mono.first.eventIndex));
     }
-    result.addAll(filtered);
+    result.addAll(mono);
+
+    if (extrapolateToEnd && result.last.eventIndex < lastEv) {
+      final refIdx = math.max(0, result.length - 15);
+      final dt = math.max(1, result.last.timeMs - result[refIdx].timeMs);
+      final de = math.max(1, result.last.eventIndex - result[refIdx].eventIndex);
+      final msPerEvent = dt / de;
+      final estEndMs = (result.last.timeMs + (lastEv - result.last.eventIndex) * msPerEvent)
+          .round()
+          .clamp(result.last.timeMs + 1, safeDuration)
+          .toInt();
+      result.add(AudioSyncKeyframe(timeMs: estEndMs, eventIndex: lastEv));
+    }
+
     if (result.last.timeMs < safeDuration) {
-      result.add(AudioSyncKeyframe(timeMs: safeDuration, eventIndex: lastEv));
+      result.add(
+        AudioSyncKeyframe(
+          timeMs: safeDuration,
+          eventIndex: extrapolateToEnd ? lastEv : result.last.eventIndex,
+        ),
+      );
     }
     return result;
   }
 
-  /// Smoothly interpolate fractional event index at [timeMs] for butter-smooth horizontal scrolling.
+  /// Smoothly interpolate fractional event index at [timeMs] for continuous horizontal scrolling.
   static double fractionalEventIndexAt(List<AudioSyncKeyframe> keyframes, int timeMs) {
     if (keyframes.isEmpty) return 0.0;
     if (timeMs <= keyframes.first.timeMs) return keyframes.first.eventIndex.toDouble();
@@ -161,22 +241,70 @@ class AudioScoreAligner {
     return fractionalEventIndexAt(keyframes, timeMs).floor().clamp(0, eventCount - 1);
   }
 
-  /// Estimate the audio timestamp (in ms) corresponding to a target [eventIndex].
+  /// Estimate the audio timestamp (in ms) when [eventIndex] is first reached, skipping
+  /// any leading silence hold and ignoring any trailing silence hold.
   static int timeMsForEventIndex(List<AudioSyncKeyframe> keyframes, int eventIndex) {
     if (keyframes.isEmpty) return 0;
-    if (eventIndex <= keyframes.first.eventIndex) return keyframes.first.timeMs;
-    if (eventIndex >= keyframes.last.eventIndex) return keyframes.last.timeMs;
 
-    for (var i = 0; i < keyframes.length - 1; i++) {
+    int startIdx = 0;
+    if (keyframes.length >= 2 && keyframes[0].eventIndex == keyframes[1].eventIndex) {
+      startIdx = 1;
+    }
+    if (eventIndex <= keyframes[startIdx].eventIndex) {
+      return keyframes[startIdx].timeMs;
+    }
+
+    for (var i = startIdx; i < keyframes.length - 1; i++) {
       final a = keyframes[i];
       final b = keyframes[i + 1];
       if (eventIndex >= a.eventIndex && eventIndex <= b.eventIndex) {
-        final span = math.max(1, b.eventIndex - a.eventIndex);
-        final frac = (eventIndex - a.eventIndex) / span;
+        if (b.eventIndex == a.eventIndex) return a.timeMs;
+        final frac = (eventIndex - a.eventIndex) / (b.eventIndex - a.eventIndex);
         return (a.timeMs + (b.timeMs - a.timeMs) * frac).round();
       }
     }
+
+    // Return earliest keyframe reaching the final event (before trailing silence hold).
+    for (var i = keyframes.length - 1; i > startIdx; i--) {
+      if (keyframes[i - 1].eventIndex < keyframes[i].eventIndex) {
+        return keyframes[i].timeMs;
+      }
+    }
     return keyframes.last.timeMs;
+  }
+
+  /// Interpolate a smooth [StripPosition] along [timeline] for [fractionalEventIndex].
+  static StripPosition? stripPositionForFractionalEvent(
+    List<ScoreBeatEvent> timeline,
+    double fractionalEventIndex,
+  ) {
+    if (timeline.isEmpty) return null;
+    final clamped = fractionalEventIndex.clamp(0.0, (timeline.length - 1).toDouble());
+    final lo = clamped.floor();
+    final hi = math.min(timeline.length - 1, lo + 1);
+    final t = clamped - lo;
+    final a = timeline[lo];
+    final b = timeline[hi];
+    if (a.segmentIndex == b.segmentIndex) {
+      return StripPosition(
+        segmentIndex: a.segmentIndex,
+        fracX: a.segmentFracX + (b.segmentFracX - a.segmentFracX) * t,
+      );
+    }
+    // Across stave boundary: smoothly finish current segment in first half, enter next in second.
+    if (t < 0.5) {
+      final u = t * 2.0;
+      return StripPosition(
+        segmentIndex: a.segmentIndex,
+        fracX: a.segmentFracX + (1.0 - a.segmentFracX) * u,
+      );
+    } else {
+      final u = (t - 0.5) * 2.0;
+      return StripPosition(
+        segmentIndex: b.segmentIndex,
+        fracX: b.segmentFracX * u,
+      );
+    }
   }
 }
 
@@ -196,24 +324,42 @@ class VideoExportResult {
   const VideoExportResult({required this.uri, required this.displayPath});
 }
 
-/// Manages selecting an audio file, decoding & syncing it to a `.cmusic` score,
-/// playing it with continuous auto-scroll, and exporting a scrolling-score `.mp4` video.
+/// Manages selecting an audio file, decoding & syncing it to a `.cmusic` score using the
+/// same live note-tracking pipeline as mic following, playing it with adjustable speed
+/// and continuous auto-scroll, and exporting a scrolling-score `.mp4` video.
 class AudioSyncService extends ChangeNotifier {
   static const MethodChannel _channel =
       MethodChannel('com.cheatmusic.cheatmusic_reader/audio_sync');
   static const EventChannel _exportProgressChannel =
       EventChannel('com.cheatmusic.cheatmusic_reader/export_progress');
 
+  /// Supported playback speed multipliers for audio-synced scrolling.
+  static const List<double> supportedPlaybackSpeeds = [
+    0.5,
+    0.75,
+    1.0,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+  ];
+
   final void Function(double fractionalEventIndex, int discreteEventIndex) onScrollFrame;
   final VoidCallback? onLoopWrapped;
 
   AudioSyncState _state = AudioSyncState.idle;
   String? _audioPath;
+  bool _ownsAudioFile = false;
   String _audioName = '';
   String _statusMessage = '';
   int _durationMs = 0;
   int _positionMs = 0;
+  double _playbackSpeed = 1.0;
   List<AudioSyncKeyframe> _keyframes = const [];
+  List<ScoreBeatEvent> _timeline = const [];
+  StripPosition? _currentPlayheadPosition;
   int _eventCount = 0;
   int _currentEventIndex = 0;
   Set<int> _playedEventIndices = const {};
@@ -238,10 +384,12 @@ class AudioSyncService extends ChangeNotifier {
   String get statusMessage => _statusMessage;
   int get durationMs => _durationMs;
   int get positionMs => _positionMs;
+  double get playbackSpeed => _playbackSpeed;
   bool get hasAudio => _audioPath != null && _state != AudioSyncState.idle;
   bool get isAnalyzing => _state == AudioSyncState.analyzing;
   bool get isPlaying => _state == AudioSyncState.playing;
   List<AudioSyncKeyframe> get keyframes => List.unmodifiable(_keyframes);
+  StripPosition? get currentPlayheadPosition => _currentPlayheadPosition;
   int get currentEventIndex => _currentEventIndex;
   Set<int> get playedEventIndices => _playedEventIndices;
 
@@ -253,6 +401,18 @@ class AudioSyncService extends ChangeNotifier {
       type: FileType.audio,
     );
     return picked?.path;
+  }
+
+  /// Format a playback speed multiplier cleanly (e.g. `1×`, `1.25×`, `1.5×`, `2×`).
+  static String formatSpeedLabel(double speed) {
+    if ((speed - speed.roundToDouble()).abs() < 1e-6) {
+      return '${speed.round()}×';
+    }
+    final s = speed.toStringAsFixed(2);
+    if (s.endsWith('0')) {
+      return '${s.substring(0, s.length - 1)}×';
+    }
+    return '$s×';
   }
 
   void setPracticeSectionLoop(
@@ -281,7 +441,8 @@ class AudioSyncService extends ChangeNotifier {
     }
   }
 
-  /// Load an audio file, decode to PCM natively, and align it to [timeline] in a background Isolate.
+  /// Load an audio file, decode to PCM natively, and align it to [timeline] in a background
+  /// Isolate using the same live note-tracking algorithm as microphone mode.
   Future<bool> loadAndAlignAudio({
     required String audioPath,
     required List<ScoreBeatEvent> timeline,
@@ -297,6 +458,7 @@ class AudioSyncService extends ChangeNotifier {
     await unload();
     _audioPath = audioPath;
     _audioName = p.basename(audioPath);
+    _timeline = List<ScoreBeatEvent>.unmodifiable(timeline);
     _eventCount = timeline.length;
     _state = AudioSyncState.analyzing;
     _statusMessage = 'Decoding audio...';
@@ -318,7 +480,7 @@ class AudioSyncService extends ChangeNotifier {
       );
       final decodedDurationMs = (decodeRes?['durationMs'] as num?)?.toInt() ?? 0;
 
-      _statusMessage = 'Aligning audio notes with score...';
+      _statusMessage = 'Listening & mapping notes to score...';
       notifyListeners();
 
       final pcmBytes = await tempPcm.readAsBytes();
@@ -354,8 +516,9 @@ class AudioSyncService extends ChangeNotifier {
       _keyframes = keyframes;
       _positionMs = 0;
       _anchorPosMs = 0;
+      _playbackSpeed = 1.0;
       _state = AudioSyncState.ready;
-      _statusMessage = 'Synced ${keyframes.length} anchors';
+      _statusMessage = 'Synced ${keyframes.length} note anchors';
       setPracticeSectionLoop(activeSection, timeline);
       _updatePositionState(0, notifyScroll: true);
       notifyListeners();
@@ -374,6 +537,87 @@ class AudioSyncService extends ChangeNotifier {
     }
   }
 
+  /// Load a freshly recorded live sight-reading session (WAV audio + live-tracked hits)
+  /// directly into the synced player and video exporter without re-decoding.
+  Future<bool> loadRecordedSession({
+    required SightReadingRecording recording,
+    required String displayName,
+    required List<ScoreBeatEvent> timeline,
+    PracticeSection? activeSection,
+    bool deleteOnUnload = true,
+  }) async {
+    await unload();
+    _audioPath = recording.audioPath;
+    _ownsAudioFile = deleteOnUnload;
+    _audioName = displayName;
+    _timeline = List<ScoreBeatEvent>.unmodifiable(timeline);
+    _eventCount = timeline.length;
+
+    final rawAnchors = recording.rawHits
+        .map((h) => AudioSyncKeyframe(timeMs: h.$1, eventIndex: h.$2))
+        .toList();
+    final keyframes = AudioScoreAligner.buildSmoothKeyframes(
+      rawAnchors: rawAnchors,
+      eventCount: timeline.length,
+      durationMs: recording.durationMs,
+      extrapolateToEnd: false,
+    );
+
+    try {
+      int playerDur = recording.durationMs;
+      if (isSupportedPlatform) {
+        final loadRes = await _channel.invokeMapMethod<String, dynamic>(
+          'loadAudio',
+          {'audioPath': recording.audioPath},
+        );
+        final nativeDur = (loadRes?['durationMs'] as num?)?.toInt() ?? 0;
+        if (nativeDur > 0) playerDur = nativeDur;
+      }
+      _durationMs = math.max(500, playerDur);
+      _keyframes = keyframes;
+      _positionMs = 0;
+      _anchorPosMs = 0;
+      _playbackSpeed = 1.0;
+      _state = AudioSyncState.ready;
+      _statusMessage = 'Sight-reading recorded';
+      setPracticeSectionLoop(activeSection, timeline);
+      _updatePositionState(0, notifyScroll: true);
+      notifyListeners();
+      return true;
+    } catch (e) {
+      _state = AudioSyncState.error;
+      _statusMessage = 'Could not load recording: $e';
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Change audio playback speed (e.g. `1.0`..`3.0` or slower `0.5`..`0.75`).
+  /// Re-anchors the local scroll timer seamlessly so cursor velocity matches the new speed.
+  Future<void> setPlaybackSpeed(double speed) async {
+    final clamped = speed.clamp(0.5, 3.0).toDouble();
+    if ((clamped - _playbackSpeed).abs() < 1e-6) return;
+
+    if (isPlaying) {
+      final currentEst = (_anchorPosMs +
+              (_playStopwatch.elapsedMilliseconds * _playbackSpeed).round())
+          .clamp(0, math.max(0, _durationMs))
+          .toInt();
+      _anchorPosMs = currentEst;
+      _playStopwatch
+        ..reset()
+        ..start();
+    }
+
+    _playbackSpeed = clamped;
+    if (isSupportedPlatform && hasAudio && !isAnalyzing) {
+      try {
+        await _channel.invokeMethod<bool>('setPlaybackSpeed', {'speed': clamped});
+      } catch (_) {}
+    }
+    notifyListeners();
+  }
+
   Future<void> play() async {
     if (!hasAudio || isAnalyzing) return;
     if (_loopStartMs != null &&
@@ -382,6 +626,11 @@ class AudioSyncService extends ChangeNotifier {
       await seekTo(_loopStartMs!);
     } else if (_durationMs > 0 && _positionMs >= _durationMs - 100) {
       await seekTo(0);
+    }
+    if (_playbackSpeed != 1.0) {
+      try {
+        await _channel.invokeMethod<bool>('setPlaybackSpeed', {'speed': _playbackSpeed});
+      } catch (_) {}
     }
     await _channel.invokeMethod<bool>('playAudio');
     _anchorPosMs = _positionMs;
@@ -395,8 +644,14 @@ class AudioSyncService extends ChangeNotifier {
 
   Future<void> pause() async {
     if (_state != AudioSyncState.playing) return;
+    final currentEst = (_anchorPosMs +
+            (_playStopwatch.elapsedMilliseconds * _playbackSpeed).round())
+        .clamp(0, math.max(0, _durationMs))
+        .toInt();
     _stopTimers();
     _playStopwatch.stop();
+    _anchorPosMs = currentEst;
+    _positionMs = currentEst;
     await _channel.invokeMethod<bool>('pauseAudio');
     _state = AudioSyncState.paused;
     notifyListeners();
@@ -423,10 +678,11 @@ class AudioSyncService extends ChangeNotifier {
 
   void _startTimers() {
     _stopTimers();
-    // 60 Hz smooth interpolation tick using local stopwatch anchored to MediaPlayer
+    // 60 Hz smooth interpolation tick using local stopwatch scaled by playbackSpeed
     _frameTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
       if (_state != AudioSyncState.playing) return;
-      final estMs = (_anchorPosMs + _playStopwatch.elapsedMilliseconds)
+      final estMs = (_anchorPosMs +
+              (_playStopwatch.elapsedMilliseconds * _playbackSpeed).round())
           .clamp(0, math.max(0, _durationMs))
           .toInt();
 
@@ -479,9 +735,14 @@ class AudioSyncService extends ChangeNotifier {
     if (_keyframes.isEmpty || _eventCount == 0) return;
     final fracIdx = AudioScoreAligner.fractionalEventIndexAt(_keyframes, posMs);
     final evIdx = fracIdx.floor().clamp(0, _eventCount - 1);
-    if (evIdx != _currentEventIndex) {
+    _currentPlayheadPosition = AudioScoreAligner.stripPositionForFractionalEvent(
+      _timeline,
+      fracIdx,
+    );
+    if (evIdx != _currentEventIndex || _playedEventIndices.isEmpty) {
       _currentEventIndex = evIdx;
-      _playedEventIndices = {for (var i = 0; i <= evIdx; i++) i};
+      final startEv = _keyframes.first.eventIndex.clamp(0, evIdx);
+      _playedEventIndices = {for (var i = startEv; i <= evIdx; i++) i};
     }
     if (notifyScroll) {
       onScrollFrame(fracIdx, evIdx);
@@ -503,12 +764,24 @@ class AudioSyncService extends ChangeNotifier {
         await _channel.invokeMethod<bool>('stopAudio');
       } catch (_) {}
     }
+    final oldPath = _audioPath;
+    final shouldDelete = _ownsAudioFile;
     _audioPath = null;
+    _ownsAudioFile = false;
+    if (shouldDelete && oldPath != null && oldPath.isNotEmpty) {
+      try {
+        final f = File(oldPath);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
     _audioName = '';
     _statusMessage = '';
     _durationMs = 0;
     _positionMs = 0;
+    _playbackSpeed = 1.0;
     _keyframes = const [];
+    _timeline = const [];
+    _currentPlayheadPosition = null;
     _eventCount = 0;
     _currentEventIndex = 0;
     _playedEventIndices = const {};

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
@@ -11,6 +12,23 @@ import 'package:permission_handler/permission_handler.dart';
 import 'cmusic_archive_service.dart';
 
 enum LibraryItemType { folder, cmusic, pdf }
+
+/// Summary returned after importing a composer `.zip` bundle into the library.
+class ZipImportResult {
+  final String targetDirectory;
+  final List<String> extractedFiles;
+  final int cmusicCount;
+  final int pdfCount;
+
+  const ZipImportResult({
+    required this.targetDirectory,
+    required this.extractedFiles,
+    required this.cmusicCount,
+    required this.pdfCount,
+  });
+
+  int get totalCount => cmusicCount + pdfCount;
+}
 
 /// Represents a folder, `.cmusic` score, or `.pdf` file in the library.
 class LibraryItem {
@@ -32,7 +50,7 @@ class LibraryItem {
       type == LibraryItemType.folder ? name : p.basenameWithoutExtension(name);
 }
 
-/// Manages local folder selection, hierarchical browsing, search, and natural sorting.
+/// Manages local folder selection, ZIP bundle import, hierarchical browsing, search, and natural sorting.
 class LibraryService {
   static final Map<String, Uint8List?> _memoryThumbCache = {};
   static final RegExp _naturalTokenRegex = RegExp(r'\d+|\D+');
@@ -118,6 +136,86 @@ class LibraryService {
       allowedExtensions: const ['cmusic', 'pdf'],
     );
     return picked?.path;
+  }
+
+  /// Prompt the user to select a `.zip` composer bundle to extract into the library.
+  static Future<String?> pickZipFile() async {
+    final picked = await FilePicker.pickFile(
+      dialogTitle: 'Import .zip Sheet Music Pack',
+      type: FileType.custom,
+      allowedExtensions: const ['zip'],
+    );
+    return picked?.path;
+  }
+
+  /// Safely extract all `.cmusic` and `.pdf` files from [zipPath] into
+  /// `<destinationRoot>/<bundleFolder>/`, defending against Zip Slip traversal and skipping
+  /// macOS metadata (`__MACOSX`) and hidden dotfiles.
+  static Future<ZipImportResult> extractZipBundle({
+    required String zipPath,
+    required String destinationRoot,
+    String? folderName,
+  }) async {
+    final zipFile = File(zipPath);
+    if (!await zipFile.exists()) {
+      throw FileSystemException('ZIP file not found', zipPath);
+    }
+
+    final rawBytes = await zipFile.readAsBytes();
+    final archive = ZipDecoder().decodeBytes(rawBytes);
+
+    final rawFolder = (folderName ?? p.basenameWithoutExtension(zipPath))
+        .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_')
+        .trim();
+    final safeFolder = rawFolder.isEmpty ? 'Imported Pack' : rawFolder;
+    final targetDir = Directory(p.join(destinationRoot, safeFolder));
+    if (!await targetDir.exists()) {
+      await targetDir.create(recursive: true);
+    }
+    final canonicalTarget = p.normalize(targetDir.absolute.path);
+
+    final extracted = <String>[];
+    int cmusicCount = 0;
+    int pdfCount = 0;
+
+    for (final entry in archive.files) {
+      if (!entry.isFile) continue;
+      final normalizedName = entry.name.replaceAll('\\', '/');
+      final parts = normalizedName.split('/').where((s) => s.isNotEmpty).toList();
+      if (parts.isEmpty) continue;
+      if (parts.any((seg) => seg == '__MACOSX' || seg == '..' || seg == '.' || seg.startsWith('.'))) {
+        continue;
+      }
+
+      final ext = p.extension(parts.last).toLowerCase();
+      if (ext != '.cmusic' && ext != '.pdf') continue;
+
+      // Avoid double-nesting when the ZIP already wraps all files in a folder matching safeFolder.
+      final relParts = (parts.length > 1 && parts.first.toLowerCase() == safeFolder.toLowerCase())
+          ? parts.sublist(1)
+          : parts;
+      final outPath = p.normalize(p.joinAll([canonicalTarget, ...relParts]));
+      if (!p.isWithin(canonicalTarget, outPath)) {
+        continue;
+      }
+
+      final outFile = File(outPath);
+      await outFile.parent.create(recursive: true);
+      await outFile.writeAsBytes(entry.content, flush: true);
+      extracted.add(outFile.path);
+      if (ext == '.cmusic') {
+        cmusicCount++;
+      } else {
+        pdfCount++;
+      }
+    }
+
+    return ZipImportResult(
+      targetDirectory: targetDir.path,
+      extractedFiles: extracted,
+      cmusicCount: cmusicCount,
+      pdfCount: pdfCount,
+    );
   }
 
   /// Convert a `file://` URI or Android primary external-storage tree URI into a filesystem path.

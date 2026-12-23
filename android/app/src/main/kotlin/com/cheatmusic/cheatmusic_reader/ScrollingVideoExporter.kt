@@ -540,13 +540,16 @@ class ScrollingVideoExporter(private val context: Context) {
                 inFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
             } else AudioFormat.ENCODING_PCM_16BIT
 
-            decoder = MediaCodec.createDecoderByType(mime)
-            decoder.configure(inFmt, null, null, 0)
-            decoder.start()
+            val isRawPcm = mime == MediaFormat.MIMETYPE_AUDIO_RAW
+            if (!isRawPcm) {
+                decoder = MediaCodec.createDecoderByType(mime)
+                decoder.configure(inFmt, null, null, 0)
+                decoder.start()
+            }
 
             val encFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, if (channels == 1) 96_000 else 128_000)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536)
             }
             encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -558,6 +561,7 @@ class ScrollingVideoExporter(private val context: Context) {
 
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
+            val rawReadBuf = if (isRawPcm) ByteBuffer.allocate(32768) else null
             var decInputEos = false
             var decOutputEos = false
             var encInputEos = false
@@ -605,77 +609,99 @@ class ScrollingVideoExporter(private val context: Context) {
             while (!encOutputEos) {
                 if (cancelled.get()) throw InterruptedException("Export cancelled.")
 
-                if (!decInputEos && pendingPcm.size < 8) {
-                    val inIdx = decoder.dequeueInputBuffer(2_000)
-                    if (inIdx >= 0) {
-                        val inBuf = decoder.getInputBuffer(inIdx)!!
-                        val sz = extractor.readSampleData(inBuf, 0)
+                if (isRawPcm) {
+                    if (!decOutputEos && pendingPcm.size < 8) {
+                        val buf = rawReadBuf!!
+                        buf.clear()
+                        val sz = extractor.readSampleData(buf, 0)
                         if (sz < 0) {
-                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             decInputEos = true
+                            decOutputEos = true
                         } else {
                             val pts = extractor.sampleTime
-                            decoder.queueInputBuffer(inIdx, 0, sz, pts, 0)
+                            if (sz > 0 && pts >= startUs - 50_000L) {
+                                val bytes = ByteArray(sz)
+                                buf.position(0)
+                                buf.get(bytes)
+                                pendingPcm.addLast(bytes)
+                            }
                             extractor.advance()
                         }
                     }
-                }
-
-                if (!decOutputEos) {
-                    val outIdx = decoder.dequeueOutputBuffer(decInfo, 2_000)
-                    when {
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val fmt = decoder.outputFormat
-                            if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                                pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                } else {
+                    val dec = decoder!!
+                    if (!decInputEos && pendingPcm.size < 8) {
+                        val inIdx = dec.dequeueInputBuffer(2_000)
+                        if (inIdx >= 0) {
+                            val inBuf = dec.getInputBuffer(inIdx)!!
+                            val sz = extractor.readSampleData(inBuf, 0)
+                            if (sz < 0) {
+                                dec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                decInputEos = true
+                            } else {
+                                val pts = extractor.sampleTime
+                                dec.queueInputBuffer(inIdx, 0, sz, pts, 0)
+                                extractor.advance()
                             }
                         }
-                        outIdx >= 0 -> {
-                            val outBuf = decoder.getOutputBuffer(outIdx)
-                            if (outBuf != null && decInfo.size > 0 && decInfo.presentationTimeUs >= startUs - 50_000L) {
-                                outBuf.position(decInfo.offset)
-                                outBuf.limit(decInfo.offset + decInfo.size)
-                                val srcChannels = decoder.outputFormat.let {
-                                    if (it.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) it.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else channels
-                                }.coerceAtLeast(1)
+                    }
 
-                                val converted: ByteArray = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT || srcChannels != channels) {
-                                    val slice = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN)
-                                    val bps = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-                                    val frames = decInfo.size / (bps * srcChannels)
-                                    val outBytes = ByteArray(frames * channels * 2)
-                                    val outBb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
-                                    for (f in 0 until frames) {
-                                        var l = 0f
-                                        var r = 0f
-                                        if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                            l = slice.float
-                                            r = if (srcChannels > 1) slice.float else l
-                                            for (c in 2 until srcChannels) slice.float
-                                        } else {
-                                            l = slice.short / 32768f
-                                            r = if (srcChannels > 1) slice.short / 32768f else l
-                                            for (c in 2 until srcChannels) slice.short
-                                        }
-                                        if (channels == 1) {
-                                            val m = (((l + r) * 0.5f) * 32767f).toInt().coerceIn(-32768, 32767)
-                                            outBb.putShort(m.toShort())
-                                        } else {
-                                            outBb.putShort((l * 32767f).toInt().coerceIn(-32768, 32767).toShort())
-                                            outBb.putShort((r * 32767f).toInt().coerceIn(-32768, 32767).toShort())
-                                        }
-                                    }
-                                    outBytes
-                                } else {
-                                    ByteArray(decInfo.size).also { outBuf.get(it) }
-                                }
-                                if (converted.isNotEmpty()) {
-                                    pendingPcm.addLast(converted)
+                    if (!decOutputEos) {
+                        val outIdx = dec.dequeueOutputBuffer(decInfo, 2_000)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val fmt = dec.outputFormat
+                                if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                                    pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                                 }
                             }
-                            decoder.releaseOutputBuffer(outIdx, false)
-                            if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                                decOutputEos = true
+                            outIdx >= 0 -> {
+                                val outBuf = dec.getOutputBuffer(outIdx)
+                                if (outBuf != null && decInfo.size > 0 && decInfo.presentationTimeUs >= startUs - 50_000L) {
+                                    outBuf.position(decInfo.offset)
+                                    outBuf.limit(decInfo.offset + decInfo.size)
+                                    val srcChannels = dec.outputFormat.let {
+                                        if (it.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) it.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else channels
+                                    }.coerceAtLeast(1)
+
+                                    val converted: ByteArray = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT || srcChannels != channels) {
+                                        val slice = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN)
+                                        val bps = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
+                                        val frames = decInfo.size / (bps * srcChannels)
+                                        val outBytes = ByteArray(frames * channels * 2)
+                                        val outBb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
+                                        for (f in 0 until frames) {
+                                            var l = 0f
+                                            var r = 0f
+                                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+                                                l = slice.float
+                                                r = if (srcChannels > 1) slice.float else l
+                                                for (c in 2 until srcChannels) slice.float
+                                            } else {
+                                                l = slice.short / 32768f
+                                                r = if (srcChannels > 1) slice.short / 32768f else l
+                                                for (c in 2 until srcChannels) slice.short
+                                            }
+                                            if (channels == 1) {
+                                                val m = (((l + r) * 0.5f) * 32767f).toInt().coerceIn(-32768, 32767)
+                                                outBb.putShort(m.toShort())
+                                            } else {
+                                                outBb.putShort((l * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+                                                outBb.putShort((r * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+                                            }
+                                        }
+                                        outBytes
+                                    } else {
+                                        ByteArray(decInfo.size).also { outBuf.get(it) }
+                                    }
+                                    if (converted.isNotEmpty()) {
+                                        pendingPcm.addLast(converted)
+                                    }
+                                }
+                                dec.releaseOutputBuffer(outIdx, false)
+                                if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                                    decOutputEos = true
+                                }
                             }
                         }
                     }

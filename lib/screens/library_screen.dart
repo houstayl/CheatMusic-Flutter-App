@@ -1,11 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../services/external_link_service.dart';
 import '../services/library_service.dart';
 import '../services/settings_service.dart';
-import '../widgets/display_settings_sheet.dart';
 import 'cmusic_reader_screen.dart';
+import 'composers_store_screen.dart';
 import 'pdf_reader_screen.dart';
 
 enum LibraryFilter { all, recent, favorites, cmusicOnly, pdfOnly }
@@ -132,6 +133,69 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _openFilePath(path);
   }
 
+  Future<void> _importZipBundle() async {
+    final zipPath = await LibraryService.pickZipFile();
+    if (zipPath == null || !mounted) return;
+
+    setState(() => _loading = true);
+    try {
+      String targetRoot;
+      if (_activeRootDir != null) {
+        targetRoot = _activeRootDir!;
+      } else {
+        final docsDir = await getApplicationDocumentsDirectory();
+        targetRoot = p.join(docsDir.path, 'CheatMusic Library');
+        await widget.settings.addRootDirectory(targetRoot);
+        _activeRootDir = targetRoot;
+      }
+
+      final res = await LibraryService.extractZipBundle(
+        zipPath: zipPath,
+        destinationRoot: targetRoot,
+      );
+      if (!mounted) return;
+
+      if (res.totalCount == 0) {
+        setState(() => _loading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('No .cmusic or .pdf files were found inside that ZIP archive.'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
+
+      setState(() {
+        _currentBrowseDir = res.targetDirectory;
+        _filter = LibraryFilter.all;
+        _searchController.clear();
+      });
+      await _refreshItems();
+      if (mounted) {
+        final packName = p.basename(res.targetDirectory);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Imported ${res.totalCount} score${res.totalCount == 1 ? '' : 's'} into "$packName".',
+            ),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _loading = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Could not import ZIP: $e'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+      }
+    }
+  }
+
   void _openItem(LibraryItem item) {
     if (item.type == LibraryItemType.folder) {
       setState(() => _currentBrowseDir = item.path);
@@ -177,17 +241,10 @@ class _LibraryScreenState extends State<LibraryScreen> {
     _refreshItems();
   }
 
-  void _openColorSettings() {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (_) => DisplaySettingsSheet(
-        settings: widget.settings,
-        showReaderControls: false,
+  void _openComposersStore() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => const ComposersStoreScreen(),
       ),
     );
   }
@@ -309,21 +366,25 @@ class _LibraryScreenState extends State<LibraryScreen> {
               title: const Text('CheatMusic', style: TextStyle(fontWeight: FontWeight.w700)),
               actions: [
                 IconButton(
+                  visualDensity: VisualDensity.compact,
+                  tooltip: 'Composers Store',
+                  icon: const Icon(Icons.storefront_outlined),
+                  onPressed: _openComposersStore,
+                ),
+                IconButton(
+                  visualDensity: VisualDensity.compact,
                   tooltip: 'Open Single File',
                   icon: const Icon(Icons.file_open_outlined),
                   onPressed: _openSingleFile,
                 ),
                 IconButton(
+                  visualDensity: VisualDensity.compact,
                   tooltip: 'Library Folders',
                   icon: const Icon(Icons.folder_outlined),
                   onPressed: _manageFolders,
                 ),
                 IconButton(
-                  tooltip: 'Color Schemes',
-                  icon: const Icon(Icons.palette_outlined),
-                  onPressed: _openColorSettings,
-                ),
-                IconButton(
+                  visualDensity: VisualDensity.compact,
                   tooltip: 'Patreon & Custom Conversion',
                   icon: const Icon(Icons.favorite_outline_rounded),
                   onPressed: () => ExternalLinkService.showLinksSheet(context),
@@ -377,6 +438,12 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 _filterChip('Favorites', LibraryFilter.favorites),
                                 _filterChip('.cmusic', LibraryFilter.cmusicOnly),
                                 _filterChip('.pdf', LibraryFilter.pdfOnly),
+                                ActionChip(
+                                  avatar: const Icon(Icons.folder_zip_outlined, size: 16),
+                                  label: const Text('Import .zip'),
+                                  visualDensity: VisualDensity.compact,
+                                  onPressed: _importZipBundle,
+                                ),
                               ],
                             ),
                           ),
@@ -579,6 +646,24 @@ class _LibraryScreenState extends State<LibraryScreen> {
                 icon: const Icon(Icons.file_open_outlined),
                 label: const Text('Open Single File'),
                 style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(220, 44),
+                ),
+              ),
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
+                onPressed: _importZipBundle,
+                icon: const Icon(Icons.folder_zip_outlined),
+                label: const Text('Import .zip Pack'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size(220, 44),
+                ),
+              ),
+              const SizedBox(height: 12),
+              FilledButton.tonalIcon(
+                onPressed: _openComposersStore,
+                icon: const Icon(Icons.storefront_outlined),
+                label: const Text('Composers Store'),
+                style: FilledButton.styleFrom(
                   minimumSize: const Size(220, 44),
                 ),
               ),

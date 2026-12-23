@@ -1,0 +1,9 @@
+# Copy this file to android/key.properties (gitignored) and point to your upload keystore
+# so every release APK shares the same signing certificate and upgrades cleanly in place.
+#
+# Generate a keystore once with:
+#   keytool -genkey -v -keystore android/app/upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+storePassword=CHANGE_ME
+keyPassword=CHANGE_ME
+keyAlias=upload
+storeFile=app/upload-keystore.jks

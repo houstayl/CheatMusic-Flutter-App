@@ -79,8 +79,8 @@ enum ComposerEra {
 
 /// Metadata for a composer's `.cmusic` bundle hosted on cheatmusic.org.
 ///
-/// Live products are fetched directly from Shopify's `https://cheatmusic.org/products.json`
-/// endpoint via [ComposerCatalogService], with [kComposerPacks] as the offline fallback.
+/// Live products are fetched from the cached Cloudflare Worker catalog API via
+/// [ComposerCatalogService], with [kComposerPacks] as the offline fallback.
 class ComposerPack {
   final String id;
   final String name;
@@ -222,7 +222,7 @@ class ComposerPack {
     return null;
   }
 
-  static String? _formatShopifyPrice(String? rawPrice) {
+  static String? _formatPrice(String? rawPrice) {
     if (rawPrice == null) return null;
     final parsed = double.tryParse(rawPrice.trim());
     if (parsed == null) return null;
@@ -233,11 +233,11 @@ class ComposerPack {
     return '\$${parsed.toStringAsFixed(2)}';
   }
 
-  /// Parse a Shopify storefront `/products.json` product entry into a [ComposerPack].
+  /// Parse a Cloudflare Worker `/api/catalog` product entry into a [ComposerPack].
   ///
   /// Only includes products whose title contains the word "Collection". Extracts the
-  /// cover image and parses pieces + total pages from the product description.
-  static ComposerPack? fromShopifyProduct(
+  /// cover image, pricing/sale badge, page count, and piece count from the product payload.
+  static ComposerPack? fromCatalogProduct(
     Map<String, dynamic> json, {
     String storeBaseUrl = 'https://cheatmusic.org',
   }) {
@@ -259,44 +259,58 @@ class ComposerPack {
     ].where((t) => t.isNotEmpty).toList();
 
     String? imageUrl;
-    final images = json['images'];
-    if (images is List && images.isNotEmpty && images.first is Map) {
-      imageUrl = _normalizeImageUrl((images.first as Map)['src']?.toString());
+    if (json['featuredImage'] is Map) {
+      imageUrl = _normalizeImageUrl((json['featuredImage'] as Map)['url']?.toString());
     }
-    if (imageUrl == null && json['image'] is Map) {
-      imageUrl = _normalizeImageUrl((json['image'] as Map)['src']?.toString());
-    }
-
-    String? priceLabel;
-    String? badge;
-    final variants = json['variants'];
-    if (variants is List && variants.isNotEmpty && variants.first is Map) {
-      final v = variants.first as Map;
-      final rawPrice = v['price']?.toString();
-      final rawCompare = v['compare_at_price']?.toString();
-      priceLabel = _formatShopifyPrice(rawPrice);
-      final pVal = double.tryParse(rawPrice ?? '');
-      final cVal = double.tryParse(rawCompare ?? '');
-      if (pVal != null && cVal != null && cVal > pVal + 0.01) {
-        badge = 'Sale';
+    if (imageUrl == null) {
+      final images = json['images'];
+      if (images is List && images.isNotEmpty && images.first is Map) {
+        final firstImg = images.first as Map;
+        imageUrl = _normalizeImageUrl((firstImg['url'] ?? firstImg['src'])?.toString());
       }
     }
 
-    final bodyHtml = (json['body_html'] as String?) ?? '';
-    final plainText = _stripHtml(bodyHtml);
+    String? rawPrice = json['price']?.toString();
+    String? rawCompare = json['compareAtPrice']?.toString();
+    final variants = json['variants'];
+    if ((rawPrice == null || rawPrice.trim().isEmpty) &&
+        variants is List &&
+        variants.isNotEmpty &&
+        variants.first is Map) {
+      final v = variants.first as Map;
+      rawPrice = v['price']?.toString();
+      rawCompare ??= v['compareAtPrice']?.toString();
+    }
+    final priceLabel = _formatPrice(rawPrice);
+    String? badge;
+    final pVal = double.tryParse(rawPrice ?? '');
+    final cVal = double.tryParse(rawCompare ?? '');
+    if (pVal != null && cVal != null && cVal > pVal + 0.01) {
+      badge = 'Sale';
+    }
+
+    final rawDesc = (json['description'] as String?)?.trim() ?? '';
+    final plainText = rawDesc.isNotEmpty
+        ? rawDesc
+        : _stripHtml((json['descriptionHtml'] as String?) ?? '');
     final pieceCount = _extractPiecesCount(plainText) ?? _extractPiecesCount(tags.join(' '));
-    final pageCount = _extractPagesCount(plainText) ?? _extractPagesCount(tags.join(' '));
+    final rawPageCount = json['pageCount'];
+    final pageCount = (rawPageCount is num && rawPageCount > 0)
+        ? rawPageCount.toInt()
+        : (_extractPagesCount(plainText) ?? _extractPagesCount(tags.join(' ')));
 
     final base = storeBaseUrl.endsWith('/')
         ? storeBaseUrl.substring(0, storeBaseUrl.length - 1)
         : storeBaseUrl;
+    final rawUrl = (json['url'] as String?)?.trim() ?? '';
+    final productUrl = rawUrl.startsWith('https://') ? rawUrl : '$base/products/$handle';
 
     final pack = ComposerPack(
       id: handle,
       name: title,
       era: ComposerEra.inferFromShopify(tags: tags, title: title, handle: handle),
       summary: '',
-      productUrl: '$base/products/$handle',
+      productUrl: productUrl,
       imageUrl: imageUrl,
       workCount: pieceCount,
       pageCount: pageCount,
@@ -377,6 +391,7 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Johann Sebastian Bach',
     era: ComposerEra.baroque,
     summary: 'Inventions, Well-Tempered Clavier, Partitas & more (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/bach-collection',
   ),
   ComposerPack.product(
     id: 'bartok',
@@ -389,30 +404,35 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Ludwig van Beethoven',
     era: ComposerEra.classical,
     summary: 'Complete Piano Sonatas, Bagatelles & Variations (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/beethoven-collection',
   ),
   ComposerPack.product(
     id: 'brahms',
     name: 'Johannes Brahms',
     era: ComposerEra.romantic,
     summary: 'Intermezzi, Rhapsodies, Ballades & Hungarian Dances (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/brahms-collection',
   ),
   ComposerPack.product(
     id: 'burgmuller',
     name: 'Friedrich Burgmüller',
     era: ComposerEra.romantic,
     summary: 'Études Op. 100, Op. 105 & Op. 109 (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/burgmuller-collection',
   ),
   ComposerPack.product(
     id: 'chopin',
     name: 'Frédéric Chopin',
     era: ComposerEra.romantic,
     summary: 'Nocturnes, Études, Ballades, Preludes & Waltzes (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/chopin-collection',
   ),
   ComposerPack.product(
     id: 'clementi',
     name: 'Muzio Clementi',
     era: ComposerEra.classical,
     summary: 'Sonatinas, Sonatas & Gradus ad Parnassum (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/clementi-collection',
   ),
   ComposerPack.product(
     id: 'couperin',
@@ -425,24 +445,28 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Carl Czerny',
     era: ComposerEra.classical,
     summary: 'School of Velocity & technical piano studies (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/czerny-collection',
   ),
   ComposerPack.product(
     id: 'debussy',
     name: 'Claude Debussy',
     era: ComposerEra.modern,
     summary: 'Préludes, Suite bergamasque, Images & Arabesques (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/debussy-collection',
   ),
   ComposerPack.product(
     id: 'dvorak',
     name: 'Antonín Dvořák',
     era: ComposerEra.romantic,
     summary: 'Humoresques, Slavonic Dances & piano cycles (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/dvorak-collection',
   ),
   ComposerPack.product(
     id: 'faure',
     name: 'Gabriel Fauré',
     era: ComposerEra.romantic,
     summary: 'Nocturnes, Barcarolles, Impromptus & Romances (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/faure-collection',
   ),
   ComposerPack.product(
     id: 'granados',
@@ -455,24 +479,28 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Edvard Grieg',
     era: ComposerEra.romantic,
     summary: 'Lyric Pieces, Holberg Suite & Piano Sonata (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/grieg-collection',
   ),
   ComposerPack.product(
     id: 'handel',
     name: 'George Frideric Handel',
     era: ComposerEra.baroque,
     summary: 'Keyboard Suites, Chaconnes & Fugues (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/handel-collection',
   ),
   ComposerPack.product(
     id: 'haydn',
     name: 'Joseph Haydn',
     era: ComposerEra.classical,
     summary: 'Complete Keyboard Sonatas & Variations (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/haydn-collection',
   ),
   ComposerPack.product(
     id: 'joplin',
     name: 'Scott Joplin',
     era: ComposerEra.modern,
     summary: 'Complete Piano Rags, Waltzes & Marches (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/scott-joplin-collection',
   ),
   ComposerPack.product(
     id: 'kabalevsky',
@@ -485,36 +513,42 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Franz Liszt',
     era: ComposerEra.romantic,
     summary: 'Transcendental Études, Hungarian Rhapsodies & Liebesträume (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/liszt-collection',
   ),
   ComposerPack.product(
     id: 'mendelssohn',
     name: 'Felix Mendelssohn',
     era: ComposerEra.romantic,
     summary: 'Songs Without Words, Variations & Rondo Capriccioso (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/mendelssohn-collection',
   ),
   ComposerPack.product(
     id: 'mozart',
     name: 'Wolfgang Amadeus Mozart',
     era: ComposerEra.classical,
     summary: 'Complete Piano Sonatas, Fantasias & Variations (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/mozart-piano-sonatas',
   ),
   ComposerPack.product(
     id: 'mussorgsky',
     name: 'Modest Mussorgsky',
     era: ComposerEra.romantic,
     summary: 'Pictures at an Exhibition & piano miniatures (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/mussorgsky-collection',
   ),
   ComposerPack.product(
     id: 'prokofiev',
     name: 'Sergei Prokofiev',
     era: ComposerEra.modern,
     summary: 'Piano Sonatas, Visions fugitives & Toccata (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/prokofiev-collection',
   ),
   ComposerPack.product(
     id: 'rachmaninoff',
     name: 'Sergei Rachmaninoff',
     era: ComposerEra.romantic,
     summary: 'Preludes, Études-Tableaux & Moments Musicaux (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/rachmaninoff-collections',
   ),
   ComposerPack.product(
     id: 'rameau',
@@ -527,6 +561,7 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Maurice Ravel',
     era: ComposerEra.modern,
     summary: 'Gaspard de la nuit, Miroirs, Jeux d’eau & Pavane (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/ravel-collection',
   ),
   ComposerPack.product(
     id: 'saint-saens',
@@ -539,30 +574,35 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Erik Satie',
     era: ComposerEra.modern,
     summary: 'Gymnopédies, Gnossiennes & piano pieces (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/satie-collection',
   ),
   ComposerPack.product(
     id: 'scarlatti',
     name: 'Domenico Scarlatti',
     era: ComposerEra.baroque,
     summary: 'Keyboard Sonatas collection (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/scarlatti-collection',
   ),
   ComposerPack.product(
     id: 'schubert',
     name: 'Franz Schubert',
     era: ComposerEra.romantic,
     summary: 'Impromptus, Moments Musicaux & Piano Sonatas (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/schubert-collection',
   ),
   ComposerPack.product(
     id: 'schumann',
     name: 'Robert Schumann',
     era: ComposerEra.romantic,
     summary: 'Kinderszenen, Carnaval, Album for the Young & Fantasie (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/schumann-collection',
   ),
   ComposerPack.product(
     id: 'scriabin',
     name: 'Alexander Scriabin',
     era: ComposerEra.modern,
     summary: 'Preludes, Études & Complete Piano Sonatas (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/scriabin-collection',
   ),
   ComposerPack.product(
     id: 'shostakovich',
@@ -575,6 +615,7 @@ const List<ComposerPack> kComposerPacks = [
     name: 'Pyotr Ilyich Tchaikovsky',
     era: ComposerEra.romantic,
     summary: 'The Seasons, Album for the Young & solo piano works (.cmusic)',
+    productUrl: 'https://cheatmusic.org/products/tchaikovsky-collection',
   ),
   ComposerPack.product(
     id: 'vivaldi',

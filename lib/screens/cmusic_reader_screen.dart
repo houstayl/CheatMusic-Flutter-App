@@ -3262,8 +3262,8 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
               boxesChip,
               cursorChip,
               cursorNotesChip,
-              halfPageChip,
             ],
+            if (allowVerticalLandscapeMicFollow) halfPageChip,
             staveSnapChip,
           ];
 

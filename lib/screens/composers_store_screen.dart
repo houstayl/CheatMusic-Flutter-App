@@ -62,11 +62,11 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
     }
   }
 
-  Future<void> _refreshRemote() async {
+  Future<void> _refreshRemote({bool forceRefresh = false}) async {
     if (_refreshing) return;
     setState(() => _refreshing = true);
     try {
-      final fresh = await _catalogService.fetchRemote();
+      final fresh = await _catalogService.fetchRemote(forceRefresh: forceRefresh);
       if (mounted) {
         setState(() {
           _packs = fresh.packs;
@@ -104,7 +104,7 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
 
     return Scaffold(
       body: RefreshIndicator(
-        onRefresh: _refreshRemote,
+        onRefresh: () => _refreshRemote(forceRefresh: true),
         child: CustomScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
@@ -131,7 +131,7 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
                   IconButton(
                     tooltip: 'Refresh Catalog',
                     icon: const Icon(Icons.refresh_rounded),
-                    onPressed: _refreshRemote,
+                    onPressed: () => _refreshRemote(forceRefresh: true),
                   ),
                 IconButton(
                   tooltip: 'Visit cheatmusic.org',

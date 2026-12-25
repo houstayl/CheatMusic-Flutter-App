@@ -168,12 +168,12 @@ class DisplaySettingsSheet extends StatelessWidget {
                       value: settings.staveFocusMode,
                       onChanged: settings.setStaveFocusMode,
                     ),
-                    if (isMicFollowActive && settings.continuousScroll)
+                    if (settings.continuousScroll)
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text('Half-Page Turn (Landscape)'),
                         subtitle: const Text(
-                          'During landscape Mic Follow, turns the left half near the end of a stave and the right half near the middle (enables Stave-Snap)',
+                          'In landscape, turns the left half near the end of a stave and the right half near the middle, or step manually (enables Stave-Snap)',
                         ),
                         value: settings.halfPageTurn,
                         onChanged: settings.setHalfPageTurn,

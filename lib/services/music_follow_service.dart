@@ -153,7 +153,7 @@ class MidiNoteDetector {
   static const int sampleRate = 22050;
   static const int fftSize = 4096;
   static const int minMidi = 28; // E1 (41.2 Hz)
-  static const int maxMidi = 98; // D7 (2349 Hz)
+  static const int maxMidi = 108; // C8 (4186 Hz)
 
   static const List<double> _harmWeights = [1.0, 0.62, 0.36, 0.22, 0.13, 0.08];
   static const List<double> _harmCap = [1.0, 0.92, 0.62, 0.42, 0.28, 0.20];
@@ -172,6 +172,10 @@ class MidiNoteDetector {
   final Float64List _csum = Float64List(fftSize ~/ 2 + 1);
   final Int32List _bitRev = Int32List(fftSize);
   final Float64List _midiHz = Float64List(128);
+  final Float64List _tunedMidiHz = Float64List(128);
+  double _tuningSemi = 0.0;
+  double _appliedTuningSemi = 0.0;
+  int _tuningFrames = 0;
 
   // Reusable peak buffers (max peaks in half-FFT is strictly < fftSize ~/ 4).
   final Float64List _peakFreq = Float64List(fftSize ~/ 4);
@@ -197,6 +201,9 @@ class MidiNoteDetector {
   /// Sorted MIDI numbers currently sounding / recently detected for UI display.
   List<int> get currentActiveMidis => List.unmodifiable(_currentActiveMidis);
 
+  /// Live-adapted piano tuning offset relative to A4 = 440 Hz, in cents (`[-35 .. +35]`).
+  double get estimatedTuningCents => _tuningSemi * 100.0;
+
   MidiNoteDetector() {
     for (var i = 0; i < fftSize; i++) {
       _window[i] = 0.5 * (1.0 - math.cos(2.0 * math.pi * i / (fftSize - 1)));
@@ -212,7 +219,9 @@ class MidiNoteDetector {
       _bitRev[i] = rev;
     }
     for (var m = 0; m < 128; m++) {
-      _midiHz[m] = midiToHz(m);
+      final hz = midiToHz(m);
+      _midiHz[m] = hz;
+      _tunedMidiHz[m] = hz;
     }
   }
 
@@ -228,6 +237,12 @@ class MidiNoteDetector {
     _displayHoldNotes = const [];
     _displayHoldFramesLeft = 0;
     _frameIndex = 0;
+    _tuningSemi = 0.0;
+    _appliedTuningSemi = 0.0;
+    _tuningFrames = 0;
+    for (var m = 0; m < 128; m++) {
+      _tunedMidiHz[m] = _midiHz[m];
+    }
     currentActiveLabel = '';
     _currentActiveMidis = const [];
     lastFrameRms = 0.0;
@@ -344,12 +359,14 @@ class MidiNoteDetector {
     _fftInPlace(_real, _imag);
 
     double maxMag = 0.0;
+    double totalPower = 0.0;
     _mag[0] = 0.0;
     _csum[0] = 0.0;
     _csum[1] = 0.0;
     for (var k = 1; k < half; k++) {
       final m = math.sqrt(_real[k] * _real[k] + _imag[k] * _imag[k]);
       _mag[k] = m;
+      totalPower += m * m;
       if (m > maxMag) maxMag = m;
       _csum[k + 1] = _csum[k] + m;
       final fl = m - _prevMag[k] * 1.12;
@@ -359,9 +376,22 @@ class MidiNoteDetector {
 
     if (maxMag < 1e-4) return null;
 
-    // Scale-invariant spectral tonality (crest factor): reject pure broadband thumps & room noise.
+    // Scale-invariant spectral tonality (crest factor) + tonal peak-power concentration:
+    // reject broadband thumps, room noise, speech, and applause (tonality ~175..270,
+    // peakPowerRatio ~0.22..0.33) while passing real piano attacks (tonality ~450..1400,
+    // peakPowerRatio ~0.70..0.99).
     final tonality = maxMag / math.max(1e-6, rms);
-    if (tonality < 175.0) {
+    double peakPowerRatio = 0.0;
+    if (totalPower > 1e-12) {
+      final peakThresh = 12.0 * (totalPower / (half - 1));
+      double peakPower = 0.0;
+      for (var k = 1; k < half; k++) {
+        final p = _mag[k] * _mag[k];
+        if (p > peakThresh) peakPower += p;
+      }
+      peakPowerRatio = peakPower / totalPower;
+    }
+    if (tonality < 250.0 || peakPowerRatio < 0.42) {
       for (var k = 1; k < half; k++) {
         _prevMag[k] = 0.5 * _prevMag[k] + 0.5 * _mag[k];
       }
@@ -418,6 +448,38 @@ class MidiNoteDetector {
       return null;
     }
 
+    // Online piano tuning adaptation (±35 cents): gently centers harmonic windows on
+    // slightly flat/sharp uprights or A=442–444 Hz concert pianos using strong mid-range peaks.
+    double devNum = 0.0;
+    double devDen = 0.0;
+    final minTuneMag = maxMag * 0.18;
+    for (var i = 0; i < peakCount; i++) {
+      final freq = _peakFreq[i];
+      if (freq < 220.0 || freq > 1800.0) continue;
+      if (_peakMag[i] < minTuneMag || _peakProm[i] < 5.0) continue;
+      final midiF = 69.0 + 12.0 * (math.log(freq / 440.0) / math.ln2);
+      final nearest = (midiF - _tuningSemi).round();
+      final dev = midiF - nearest;
+      if (dev.abs() <= 0.40) {
+        final w = _peakMag[i];
+        devNum += dev * w;
+        devDen += w;
+      }
+    }
+    if (devDen > 0.0) {
+      final frameDev = (devNum / devDen).clamp(-0.35, 0.35);
+      _tuningFrames++;
+      final alpha = _tuningFrames <= 15 ? 0.20 : 0.03;
+      _tuningSemi = (_tuningSemi * (1.0 - alpha) + frameDev * alpha).clamp(-0.35, 0.35);
+      if ((_tuningSemi - _appliedTuningSemi).abs() >= 0.01) {
+        _appliedTuningSemi = _tuningSemi;
+        final ratio = math.pow(2.0, _tuningSemi / 12.0).toDouble();
+        for (var m = 0; m < 128; m++) {
+          _tunedMidiHz[m] = _midiHz[m] * ratio;
+        }
+      }
+    }
+
     // 1. Detect NEW ONSETS via iterative harmonic-cancelling on residual positive spectral flux.
     final newlyStruck = <int>{};
     final hIdxs = Int32List(6);
@@ -432,7 +494,7 @@ class MidiNoteDetector {
 
         for (var m = minMidi; m <= maxMidi; m++) {
           if (newlyStruck.contains(m)) continue;
-          final f0 = _midiHz[m];
+          final f0 = _tunedMidiHz[m];
           for (var h = 0; h < 6; h++) {
             final tol = h < 2 ? 0.025 : 0.029;
             final match = _matchPeak(_resFlux, peakCount, f0 * (h + 1), tol);
@@ -501,7 +563,7 @@ class MidiNoteDetector {
         if (bestMidi >= 40) {
           final lowMidi = bestMidi - 12;
           if (lowMidi >= minMidi && !newlyStruck.contains(lowMidi)) {
-            final fLow = _midiHz[lowMidi];
+            final fLow = _tunedMidiHz[lowMidi];
             final kLow = (fLow / binHz).round();
             if (kLow >= 2 && kLow < half - 2) {
               final lowFl = math.max(
@@ -550,7 +612,7 @@ class MidiNoteDetector {
       _prevMag[k] = _mag[k] > decayed ? _mag[k] : decayed;
     }
     for (var m = minMidi; m <= maxMidi; m++) {
-      final f0 = _midiHz[m];
+      final f0 = _tunedMidiHz[m];
       final a1 = _matchPeak(_peakMag, peakCount, f0, 0.025).$2;
       final a2 = _matchPeak(_peakMag, peakCount, f0 * 2.0, 0.025).$2;
       final eNow = a1 + 0.55 * a2;
@@ -564,7 +626,7 @@ class MidiNoteDetector {
     final activeReleaseFloor = math.max(1.0, maxMag * 0.045);
     for (final m in _activeNotes.keys.toList()) {
       if (newlyStruck.contains(m)) continue;
-      final f0 = _midiHz[m];
+      final f0 = _tunedMidiHz[m];
       final a1 = _matchPeak(_peakMag, peakCount, f0, 0.025).$2;
       final a2 = _matchPeak(_peakMag, peakCount, f0 * 2.0, 0.025).$2;
       if (a1 + 0.5 * a2 < activeReleaseFloor) {

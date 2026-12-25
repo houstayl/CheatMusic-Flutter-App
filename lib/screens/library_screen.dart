@@ -446,10 +446,15 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ],
             ),
 
-            // Search, Filter chips, and Folder breadcrumb collapse smoothly on scroll
+            // First-launch prompt + Search, Filter chips, and Folder breadcrumb collapse smoothly on scroll
             SliverToBoxAdapter(
               child: Column(
                 children: [
+                  if (hasRoots && !widget.settings.hasSelectedUserRootDirectory)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+                      child: _buildSelectRootDirectoryBanner(context),
+                    ),
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                     child: Column(
@@ -646,6 +651,73 @@ class _LibraryScreenState extends State<LibraryScreen> {
     );
   }
 
+  Widget _buildSelectRootDirectoryBanner(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.primaryContainer.withValues(alpha: 0.28),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: theme.colorScheme.primary.withValues(alpha: 0.75),
+          width: 1.5,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: theme.colorScheme.primary.withValues(alpha: 0.18),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.create_new_folder_rounded,
+                  color: theme.colorScheme.primary,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text(
+                  'Select Your Root Directory',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'Choose the folder on your device containing your .cmusic and .pdf sheet music. '
+            'You are currently viewing the 8 included starter scores.',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              height: 1.35,
+            ),
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: FilledButton.icon(
+              onPressed: _addRootFolder,
+              icon: const Icon(Icons.folder_open_rounded),
+              label: const Text('Select Root Directory'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(double.infinity, 44),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildEmptyOnboarding(BuildContext context) {
     final theme = Theme.of(context);
     return Center(
@@ -680,13 +752,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
               ),
               const SizedBox(height: 20),
               Text(
-                'Select Your Sheet Music Folder',
+                'Select Your Root Directory',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
               ),
               const SizedBox(height: 10),
               Text(
-                'Choose the root folder containing your .cmusic and .pdf scores. '
+                'Choose the root directory containing your .cmusic and .pdf scores. '
                 'Subfolders and search are indexed automatically offline.',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(
@@ -697,7 +769,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
               FilledButton.icon(
                 onPressed: _addRootFolder,
                 icon: const Icon(Icons.folder_open_rounded),
-                label: const Text('Select Root Folder'),
+                label: const Text('Select Root Directory'),
                 style: FilledButton.styleFrom(
                   minimumSize: const Size(220, 48),
                 ),

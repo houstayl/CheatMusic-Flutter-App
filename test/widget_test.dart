@@ -1629,6 +1629,111 @@ void main() {
     }
   });
 
+  test('AudioScoreAligner detects unrolled repeats, rejects leading/trailing live applause, and handles detuned audio',
+      () {
+    const sr = AudioScoreAligner.sampleRate; // 22050
+    // Build an 80-event non-repeating melodic score (Section A = 0..39, Section B = 40..79)
+    final rng = math.Random(42);
+    final scoreMidis = List<int>.generate(80, (i) {
+      final base = i < 40 ? 60 : 65;
+      final pattern = [0, 4, 7, 11, 2, 5, 9, 12, 7, 3, 10, 6];
+      return base + pattern[(i * 7 + (i ~/ 4) * 3) % pattern.length];
+    });
+
+    final timeline = List<ScoreBeatEvent>.generate(80, (i) {
+      final m = scoreMidis[i];
+      final pc = m % 12;
+      final chroma = Float64List(12);
+      chroma[pc] = 1.0;
+      return ScoreBeatEvent(
+        index: i,
+        segmentIndex: i ~/ 20,
+        pageIndex: 0,
+        segmentFracX: (i % 20) / 20.0,
+        nativeX: (i % 20) * 50.0,
+        midiNotes: {m},
+        pitchClasses: {pc},
+        chromaTemplate: chroma,
+      );
+    });
+
+    // Performance plays: 4s loud broadband applause + Section A (0..39) + REPEAT Section A (0..39)
+    // + Section B (40..79) + 5s loud broadband applause, detuned +30 cents sharp!
+    final playedEvents = <int>[
+      for (var i = 0; i < 40; i++) i,
+      for (var i = 0; i < 40; i++) i,
+      for (var i = 40; i < 80; i++) i,
+    ];
+    final leadApplauseSamples = sr * 4;
+    final trailApplauseSamples = sr * 5;
+    final noteSamples = (sr * 0.45).round(); // 120 events * 0.45s = 54s of music
+    final totalSamples =
+        leadApplauseSamples + playedEvents.length * noteSamples + trailApplauseSamples;
+    final pcmBytes = Uint8List(totalSamples * 2);
+    final bd = ByteData.sublistView(pcmBytes);
+
+    // 1. Leading broadband concert applause
+    for (var i = 0; i < leadApplauseSamples; i++) {
+      final n = (rng.nextDouble() * 2.0 - 1.0) * 0.14;
+      bd.setInt16(i * 2, (n * 32767).round().clamp(-32768, 32767), Endian.little);
+    }
+
+    // 2. Piano performance detuned +30 cents sharp
+    const tuningRatio = 1.01747969; // 2^(0.30/12)
+    var writePos = leadApplauseSamples;
+    for (final evIdx in playedEvents) {
+      final f0 = MidiNoteDetector.midiToHz(scoreMidis[evIdx]) * tuningRatio;
+      for (var i = 0; i < noteSamples; i++) {
+        final t = i / sr;
+        final env = i < 300 ? (i / 300.0) : math.exp(-3.2 * t);
+        final s = 0.45 *
+            env *
+            (math.sin(2 * math.pi * f0 * t) +
+                0.45 * math.sin(2 * math.pi * f0 * 2 * t) +
+                0.20 * math.sin(2 * math.pi * f0 * 3 * t));
+        bd.setInt16(writePos * 2, (s * 32767).round().clamp(-32768, 32767), Endian.little);
+        writePos++;
+      }
+    }
+
+    // 3. Trailing broadband concert applause
+    for (var i = 0; i < trailApplauseSamples; i++) {
+      final n = (rng.nextDouble() * 2.0 - 1.0) * 0.16;
+      bd.setInt16((writePos + i) * 2, (n * 32767).round().clamp(-32768, 32767), Endian.little);
+    }
+
+    final durationMs = ((totalSamples * 1000) / sr).round();
+    final keyframes = AudioScoreAligner.alignPcmBytesToScore(pcmBytes, timeline, durationMs);
+    expect(keyframes.length, greaterThanOrEqualTo(20));
+
+    // Leading 4s applause must hold near event 0 (not drift during applause)
+    expect(AudioScoreAligner.eventIndexAt(keyframes, 2000, 80), lessThanOrEqualTo(2));
+
+    // Mid pass 1 (t = 4s + 20 * 0.45s = 13.0s) should be near event 20
+    final pass1Mid = AudioScoreAligner.eventIndexAt(keyframes, 13000, 80);
+    expect(pass1Mid, inInclusiveRange(15, 25));
+
+    // Repeat jump must be detected between pass 1 (ends at 22s) and pass 2 (22s..40s)
+    int backJumps = 0;
+    for (var i = 1; i < keyframes.length; i++) {
+      if (keyframes[i].eventIndex < keyframes[i - 1].eventIndex - 10) {
+        backJumps++;
+      }
+    }
+    expect(backJumps, greaterThanOrEqualTo(1));
+
+    // Mid pass 2 repeat (t = 22s + 20 * 0.45s = 31.0s) should again be near event 20
+    final pass2Mid = AudioScoreAligner.eventIndexAt(keyframes, 31000, 80);
+    expect(pass2Mid, inInclusiveRange(15, 25));
+
+    // Mid Section B (t = 40s + 20 * 0.45s = 49.0s) should be near event 60
+    final secBMid = AudioScoreAligner.eventIndexAt(keyframes, 49000, 80);
+    expect(secBMid, inInclusiveRange(55, 65));
+
+    // Trailing applause (last 4s) must hold near the end of the score (event 79)
+    expect(AudioScoreAligner.eventIndexAt(keyframes, durationMs - 2000, 80), greaterThanOrEqualTo(75));
+  });
+
   testWidgets('ComposersStoreScreen lists 36 composers, filters cleanly, and opens from LibraryScreen',
       (tester) async {
     expect(kComposerPacks.length, 36);
@@ -2012,75 +2117,115 @@ void main() {
     expect(cached.packs.first.productUrl, 'https://cheatmusic.org/products/bach-complete');
   });
 
-  test('ComposerCatalogService parses Shopify https://cheatmusic.org/products.json Collection items cleanly',
+  test('ComposerCatalogService parses Cloudflare Worker /api/catalog Collection items cleanly',
       () async {
     SharedPreferences.setMockInitialValues({});
     expect(
       ComposerCatalogService.defaultCatalogUrl,
-      'https://cheatmusic.org/products.json?limit=250',
+      'https://cheatmusic-r2-downloads.cheatmusic-r2-downloads-worker.workers.dev/api/catalog',
     );
 
-    final shopifyJson = jsonEncode({
+    final workerJson = jsonEncode({
+      'ok': true,
+      'count': 4,
+      'generatedAt': '2026-12-25T13:55:00.000Z',
+      'currencyCode': 'USD',
       'products': [
         {
-          'id': 1001,
-          'title': 'Frédéric Chopin Collection',
+          'id': '1001',
+          'gid': 'gid://shopify/Product/1001',
           'handle': 'chopin-collection',
-          'body_html':
-              '<p>All Nocturnes &amp; Études in <strong>.cmusic</strong> format.</p>'
-                  '<ul><li>Pieces: 120</li><li>Total Pages: 1,450</li></ul>',
-          'updated_at': '2026-12-20T10:00:00Z',
+          'title': 'Frédéric Chopin Collection',
+          'url': 'https://cheatmusic.org/products/chopin-collection',
+          'productType': 'Sheet Music',
+          'vendor': 'CheatMusic',
           'tags': ['Piano'],
+          'updatedAt': '2026-12-20T10:00:00Z',
+          'description': '120 pieces · 1,450 pages total. All Nocturnes & Études.',
+          'pageCount': 1450,
+          'price': '14.99',
+          'compareAtPrice': '24.99',
+          'currencyCode': 'USD',
+          'availableForSale': true,
+          'featuredImage': {
+            'url': 'https://cdn.shopify.com/s/files/1/chopin-cover.jpg',
+            'altText': 'Chopin',
+            'width': 800,
+            'height': 800,
+          },
           'images': [
-            {'src': 'https://cdn.shopify.com/s/files/1/chopin-cover.jpg'},
+            {'url': 'https://cdn.shopify.com/s/files/1/chopin-cover.jpg'},
           ],
           'variants': [
-            {'price': '14.99', 'compare_at_price': '24.99'},
+            {
+              'id': '9001',
+              'price': '14.99',
+              'compareAtPrice': '24.99',
+              'availableForSale': true,
+            },
           ],
         },
         {
-          'id': 1002,
-          'title': 'Bach Complete Collection',
+          'id': '1002',
+          'gid': 'gid://shopify/Product/1002',
           'handle': 'bach-collection',
-          'body_html': '<p>Includes 48 pieces across 612 pages of colored sheet music.</p>',
-          'updated_at': '2026-12-21T10:00:00Z',
+          'title': 'Bach Complete Collection',
+          'url': 'https://cheatmusic.org/products/bach-collection',
           'tags': ['Baroque'],
+          'updatedAt': '2026-12-21T10:00:00Z',
+          'description': 'Includes 48 pieces across 612 pages of colored sheet music.',
+          'pageCount': 612,
+          'price': '0.00',
+          'compareAtPrice': '15.00',
+          'currencyCode': 'USD',
+          'availableForSale': true,
+          'featuredImage': null,
           'images': [
-            {'src': 'https://cdn.shopify.com/s/files/1/bach-cover.jpg'},
+            {'url': 'https://cdn.shopify.com/s/files/1/bach-cover.jpg'},
           ],
           'variants': [
-            {'price': '19.00', 'compare_at_price': null},
+            {'id': '9002', 'price': '0.00', 'compareAtPrice': '15.00'},
           ],
         },
         {
-          'id': 1003,
-          'title': 'Custom Conversion',
+          'id': '1003',
           'handle': 'custom-conversion',
-          'body_html': '<p>Convert your own PDF</p>',
-          'variants': [
-            {'price': '5.00'},
-          ],
+          'title': 'Custom Conversion',
+          'url': 'https://cheatmusic.org/products/custom-conversion',
+          'description': 'Convert your own PDF',
+          'pageCount': null,
+          'price': '3.00',
+          'compareAtPrice': null,
         },
         {
-          'id': 1004,
-          'title': 'Moonlight Sonata Single Sheet',
-          'handle': 'moonlight-sonata',
-          'body_html': '<p>1 piece, 14 pages</p>',
-          'variants': [
-            {'price': '2.00'},
-          ],
+          'id': '1004',
+          'handle': 'chords',
+          'title': 'All Chords',
+          'url': 'https://cheatmusic.org/products/chords',
+          'description': '',
+          'pageCount': null,
+          'price': '0.00',
+          'compareAtPrice': null,
         },
       ],
     });
 
     final client = MockClient((req) async {
-      expect(req.url.toString(), 'https://cheatmusic.org/products.json?limit=250');
-      return http.Response(shopifyJson, 200);
+      expect(
+        req.url.toString(),
+        'https://cheatmusic-r2-downloads.cheatmusic-r2-downloads-worker.workers.dev/api/catalog',
+      );
+      return http.Response(
+        workerJson,
+        200,
+        headers: const {'etag': '"cat-v1"'},
+      );
     });
     final service = ComposerCatalogService(httpClient: client);
     final res = await service.fetchRemote();
 
     expect(res.source, ComposerCatalogSource.remote);
+    expect(res.updatedAt, '2026-12-25T13:55:00.000Z');
     // Only products containing "Collection" are included, sorted alphabetically
     expect(res.packs.length, 2);
 
@@ -2090,8 +2235,8 @@ void main() {
     expect(res.packs[0].workCount, 48);
     expect(res.packs[0].pageCount, 612);
     expect(res.packs[0].summary, '48 pieces • 612 pages');
-    expect(res.packs[0].priceLabel, '\$19');
-    expect(res.packs[0].badge, isNull);
+    expect(res.packs[0].priceLabel, 'Free');
+    expect(res.packs[0].badge, 'Sale');
     expect(res.packs[0].productUrl, 'https://cheatmusic.org/products/bach-collection');
 
     expect(res.packs[1].id, 'chopin-collection');
@@ -2102,6 +2247,100 @@ void main() {
     expect(res.packs[1].summary, '120 pieces • 1,450 pages');
     expect(res.packs[1].priceLabel, '\$14.99');
     expect(res.packs[1].badge, 'Sale');
+  });
+
+  test('ComposerCatalogService caches for 5 minutes, sends If-None-Match ETag, handles 304, and fetches single product',
+      () async {
+    SharedPreferences.setMockInitialValues({});
+
+    var fakeNow = DateTime.utc(2026, 12, 25, 14, 0, 0);
+    var requestCount = 0;
+    String? lastIfNoneMatch;
+
+    final catalogJson = jsonEncode({
+      'ok': true,
+      'count': 1,
+      'generatedAt': '2026-12-25T14:00:00.000Z',
+      'currencyCode': 'USD',
+      'products': [
+        {
+          'id': '123',
+          'handle': 'bach-collection',
+          'title': 'Bach Collection',
+          'url': 'https://cheatmusic.org/products/bach-collection',
+          'description': '188 pieces · 1,200 pages total',
+          'pageCount': 1200,
+          'price': '0.00',
+          'compareAtPrice': '15.00',
+          'featuredImage': {'url': 'https://cdn.shopify.com/s/files/1/bach.jpg'},
+        },
+      ],
+    });
+
+    final singleProductJson = jsonEncode({
+      'ok': true,
+      'generatedAt': '2026-12-25T14:00:00.000Z',
+      'product': {
+        'id': '123',
+        'handle': 'bach-collection',
+        'title': 'Bach Collection',
+        'url': 'https://cheatmusic.org/products/bach-collection',
+        'description': '188 pieces · 1,200 pages total',
+        'pageCount': 1200,
+        'price': '0.00',
+        'compareAtPrice': '15.00',
+        'featuredImage': {'url': 'https://cdn.shopify.com/s/files/1/bach.jpg'},
+      },
+    });
+
+    final client = MockClient((req) async {
+      if (req.url.queryParameters['handle'] == 'bach-collection') {
+        return http.Response(singleProductJson, 200);
+      }
+      if (req.url.queryParameters['handle'] == 'missing-product') {
+        return http.Response('{"ok":false,"error":"Product not found"}', 404);
+      }
+      requestCount++;
+      lastIfNoneMatch = req.headers['If-None-Match'];
+      if (lastIfNoneMatch == '"cat-etag-1"') {
+        return http.Response('', 304, headers: const {'etag': '"cat-etag-1"'});
+      }
+      return http.Response(catalogJson, 200, headers: const {'etag': '"cat-etag-1"'});
+    });
+
+    final service = ComposerCatalogService(
+      httpClient: client,
+      now: () => fakeNow,
+    );
+
+    // 1. Initial fetch -> HTTP 200, stores ETag + timestamp
+    final first = await service.fetchRemote();
+    expect(first.source, ComposerCatalogSource.remote);
+    expect(first.packs.length, 1);
+    expect(requestCount, 1);
+    expect(lastIfNoneMatch, isNull);
+
+    // 2. Within 5 minutes (2 min later) -> served from local cache with zero network requests
+    fakeNow = fakeNow.add(const Duration(minutes: 2));
+    final cachedWithinTtl = await service.fetchRemote();
+    expect(cachedWithinTtl.source, ComposerCatalogSource.cached);
+    expect(cachedWithinTtl.packs.first.id, 'bach-collection');
+    expect(requestCount, 1);
+
+    // 3. After 5 minutes (6 min total) -> sends If-None-Match and handles HTTP 304 Not Modified
+    fakeNow = fakeNow.add(const Duration(minutes: 4));
+    final revalidated = await service.fetchRemote();
+    expect(revalidated.source, ComposerCatalogSource.remote);
+    expect(revalidated.packs.length, 1);
+    expect(requestCount, 2);
+    expect(lastIfNoneMatch, '"cat-etag-1"');
+
+    // 4. Single-product endpoint: 200 & 404
+    final single = await service.fetchProduct('bach-collection');
+    expect(single, isNotNull);
+    expect(single!.pageCount, 1200);
+    expect(single.workCount, 188);
+    expect(await service.fetchProduct('missing-product'), isNull);
   });
 
   testWidgets('Switching between Horizontal and Vertical scroll preserves stave position instead of resetting to page start',
@@ -2828,6 +3067,74 @@ void main() {
     expect(detector.currentActiveLabel, contains('G5'));
   });
 
+  test(
+      'MidiNoteDetector rejects broadband applause noise, detects top-octave D#7..C8 notes, and adapts to detuned piano',
+      () {
+    const sr = MidiNoteDetector.sampleRate;
+    const hop = 1024;
+    final detector = MidiNoteDetector();
+    final rng = math.Random(123);
+
+    // 1. Broadband applause / clapping noise must produce zero false detections
+    var noiseHits = 0;
+    for (var frame = 0; frame < 30; frame++) {
+      final buf = List<double>.generate(hop, (_) => (rng.nextDouble() * 2.0 - 1.0) * 0.15);
+      if (detector.pushSamples(buf) != null) noiseHits++;
+    }
+    expect(noiseHits, 0);
+
+    // 2. Top-octave notes above old D7 (98) cap: D#7 (99, La Campanella) and C8 (108)
+    for (final targetMidi in [99, 108]) {
+      detector.reset();
+      final f0 = MidiNoteDetector.midiToHz(targetMidi);
+      bool detected = false;
+      for (var frame = 0; frame < 14; frame++) {
+        final buf = List<double>.generate(hop, (i) {
+          final sIdx = frame * hop + i;
+          final t = sIdx / sr;
+          final env = sIdx < 250 ? sIdx / 250.0 : math.exp(-2.0 * t);
+          return 0.35 *
+              env *
+              (math.sin(2 * math.pi * f0 * t) + 0.35 * math.sin(2 * math.pi * f0 * 2 * t));
+        });
+        final ev = detector.pushSamples(buf);
+        if (ev != null && ev.newMidiNotes.contains(targetMidi)) {
+          detected = true;
+        }
+      }
+      expect(detected, isTrue, reason: 'Expected MidiNoteDetector to detect MIDI $targetMidi');
+    }
+
+    // 3. Out-of-tune upright piano (-30 cents flat): adapts tuning and still detects exact MIDI notes
+    detector.reset();
+    const flatRatio = 0.9828205985; // 2^(-0.30/12)
+    final detunedMidis = [60, 64, 67, 72]; // C4, E4, G4, C5
+    final detectedMidis = <int>{};
+    for (final m in detunedMidis) {
+      final f0 = MidiNoteDetector.midiToHz(m) * flatRatio;
+      for (var frame = 0; frame < 12; frame++) {
+        final buf = List<double>.generate(hop, (i) {
+          final sIdx = frame * hop + i;
+          final t = sIdx / sr;
+          final env = sIdx < 300 ? sIdx / 300.0 : math.exp(-2.2 * t);
+          return 0.40 *
+              env *
+              (math.sin(2 * math.pi * f0 * t) +
+                  0.45 * math.sin(2 * math.pi * f0 * 2 * t) +
+                  0.20 * math.sin(2 * math.pi * f0 * 3 * t));
+        });
+        final ev = detector.pushSamples(buf);
+        if (ev != null) detectedMidis.addAll(ev.newMidiNotes);
+      }
+      // Brief silence gap between notes
+      for (var frame = 0; frame < 3; frame++) {
+        detector.pushSamples(List<double>.filled(hop, 0.0));
+      }
+    }
+    expect(detectedMidis, containsAll(detunedMidis));
+    expect(detector.estimatedTuningCents, inInclusiveRange(-35.0, -15.0));
+  });
+
   test('HalfPageTurnState turns left half near stave end and right half approaching stave middle', () {
     // 3 staves (0, 1, 2)
     var state = const HalfPageTurnState.single(0);
@@ -2880,7 +3187,7 @@ void main() {
   });
 
   testWidgets(
-      'Half-Page Turn requires Mic Follow, auto-enables Stave-Snap, and Page Flip toggle replaces Vertical Scroll',
+      'Half-Page Turn shows in vertical scroll without Mic Follow, hides in Page Flip/Horizontal, auto-enables Stave-Snap, and Page Flip toggle replaces Vertical Scroll',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final settings = AppSettings();
@@ -2894,7 +3201,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
-    // 1. When Mic Follow is OFF, Half-Page Turn is hidden; Page Flip toggle replaces Vertical Scroll
+    // 1. Even when Mic Follow is OFF, Half-Page Turn is visible in vertical scroll mode; Page Flip toggle replaces Vertical Scroll
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData.dark(useMaterial3: true),
@@ -2909,39 +3216,28 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Half-Page Turn (Landscape)'), findsNothing);
+    expect(find.text('Half-Page Turn (Landscape)'), findsOneWidget);
     expect(find.text('Vertical Scroll'), findsNothing);
     expect(find.text('Page Flip'), findsOneWidget);
     expect(settings.continuousScroll, isTrue);
 
-    // Turning Page Flip ON switches continuousScroll to false; turning it OFF restores vertical scroll
+    // Turning Page Flip ON switches continuousScroll to false and hides Half-Page Turn; turning it OFF restores both
     await tester.ensureVisible(find.text('Page Flip'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Page Flip'));
     await tester.pumpAndSettle();
     expect(settings.continuousScroll, isFalse);
+    expect(find.text('Half-Page Turn (Landscape)'), findsNothing);
+    await tester.ensureVisible(find.text('Page Flip'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Page Flip'));
     await tester.pumpAndSettle();
     expect(settings.continuousScroll, isTrue);
+    expect(find.text('Half-Page Turn (Landscape)'), findsOneWidget);
 
-    // 2. When Mic Follow is ON, Half-Page Turn appears and enabling it auto-turns on Stave-Snap
+    // 2. Enabling Half-Page Turn auto-turns on Stave-Snap
     expect(settings.staveFocusMode, isFalse);
     expect(settings.halfPageTurn, isFalse);
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: ThemeData.dark(useMaterial3: true),
-        home: Scaffold(
-          body: DisplaySettingsSheet(
-            settings: settings,
-            showReaderControls: true,
-            isMicFollowActive: true,
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.text('Half-Page Turn (Landscape)'), findsOneWidget);
     await tester.ensureVisible(find.text('Half-Page Turn (Landscape)'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Half-Page Turn (Landscape)'));
@@ -2957,7 +3253,7 @@ void main() {
     expect(settings.halfPageTurn, isTrue);
     expect(settings.staveFocusMode, isTrue);
 
-    // 3. Open CmusicReaderScreen in Landscape with Mic Follow OFF -> Half-Page & Auto-Fit chips are hidden
+    // 3. Open CmusicReaderScreen in Landscape vertical scroll with Mic Follow OFF -> Half-Page chip is shown, Auto-Fit is hidden
     tester.view.physicalSize = const Size(920, 480);
     await tester.pumpWidget(
       MaterialApp(
@@ -2971,7 +3267,7 @@ void main() {
       if (find.byType(ContinuousSheetViewport).evaluate().isNotEmpty) break;
     }
     expect(find.byType(ContinuousSheetViewport), findsOneWidget);
-    expect(find.text('Half-Page'), findsNothing);
+    expect(find.text('Half-Page'), findsOneWidget);
     expect(find.text('Auto-Fit'), findsNothing);
 
     final vertState = tester.state<ContinuousSheetViewportState>(
@@ -3128,7 +3424,58 @@ void main() {
     );
   });
 
-  testWidgets('Dragging cursor handle scrubs playhead in Horizontal and Vertical viewports',
+  testWidgets(
+      'First-launch LibraryScreen prominently prompts user to select a root directory when only Starter Scores exist',
+      (tester) async {
+    late Directory starterDir;
+    late Directory userDir;
+    late AppSettings settings;
+
+    await tester.runAsync(() async {
+      final base = await Directory.systemTemp.createTemp('first_launch_root_test_');
+      starterDir = Directory('${base.path}/Starter Scores');
+      await starterDir.create();
+      await File('${starterDir.path}/Starter.cmusic').writeAsBytes([1, 2, 3]);
+      userDir = Directory('${base.path}/My Sheet Music');
+      await userDir.create();
+
+      SharedPreferences.setMockInitialValues({});
+      settings = AppSettings();
+      await settings.load();
+      await settings.addRootDirectory(starterDir.path, userSelected: false);
+    });
+
+    try {
+      tester.view.physicalSize = const Size(360, 740);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: LibraryScreen(settings: settings),
+        ),
+      );
+      await pumpUntilFound(tester, find.text('Starter'));
+
+      expect(settings.hasSelectedUserRootDirectory, isFalse);
+      expect(find.text('Select Your Root Directory'), findsOneWidget);
+      expect(find.text('Select Root Directory'), findsOneWidget);
+
+      // Once user selects a root directory, the first-launch banner disappears cleanly
+      await tester.runAsync(() => settings.addRootDirectory(userDir.path));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(settings.hasSelectedUserRootDirectory, isTrue);
+      expect(find.text('Select Your Root Directory'), findsNothing);
+    } finally {
+      await tester.runAsync(() => starterDir.parent.delete(recursive: true));
+    }
+  });
+
+  testWidgets('Dragging playhead cursor scrubs position in Horizontal and Vertical viewports',
       (tester) async {
     final seg = StaveStripSegment(
       globalIndex: 0,
@@ -3194,10 +3541,10 @@ void main() {
     await tester.pump();
 
     // Segment width = 1000 * (300/240) = 1250; event 0 at fracX=0.1 -> screenX = 125.0.
-    // Drag cursor handle from x=125 to x=625 (fracX=0.5 -> event 2).
-    final gestureH = await tester.startGesture(const Offset(125, 24));
+    // Drag playhead cursor line from x=125 to x=625 (fracX=0.5 -> event 2).
+    final gestureH = await tester.startGesture(const Offset(125, 150));
     await tester.pump();
-    await gestureH.moveTo(const Offset(625, 24));
+    await gestureH.moveTo(const Offset(625, 150));
     await tester.pump();
     await gestureH.up();
     await tester.pump(const Duration(milliseconds: 60));
@@ -3267,10 +3614,10 @@ void main() {
     await tester.pump();
 
     // Page width 1000 maps to viewport width 800 -> event 0 nativeX=100 -> screenX=80,
-    // stave topY=100 -> screenY=80. Drag right to x=560 (nativeX=700 -> event 3).
-    final gestureV = await tester.startGesture(const Offset(80, 80));
+    // stave y=100..300 -> screenY=80..240. Drag right to x=560 (nativeX=700 -> event 3).
+    final gestureV = await tester.startGesture(const Offset(80, 140));
     await tester.pump();
-    await gestureV.moveTo(const Offset(560, 80));
+    await gestureV.moveTo(const Offset(560, 140));
     await tester.pump();
     await gestureV.up();
     await tester.pump(const Duration(milliseconds: 60));

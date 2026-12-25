@@ -39,7 +39,7 @@ class _ViewportCamera extends ChangeNotifier {
   Offset? drawEndImg;
   Offset? drawFingerScreen;
 
-  // Live cursor-handle drag state.
+  // Live cursor drag state.
   bool isDraggingCursor = false;
 
   void setDraggingCursor(bool dragging) {
@@ -1067,7 +1067,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     return (topPt, botPt);
   }
 
-  bool _hitTestsCursorHandle(Offset localPos) {
+  bool _hitTestsCursor(Offset localPos) {
     final span = _activeCursorScreenSpan();
     if (span == null) return false;
     final (topPt, botPt) = span;
@@ -1128,13 +1128,13 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   }
 
   void _onScaleStart(ScaleStartDetails details) {
-    // 1. Check draggable Mic/MIDI playhead cursor handle first so dragging never cancels half-page split!
+    // 1. Check draggable Mic/MIDI playhead cursor line first so dragging never cancels half-page split.
     final downPos = _lastPointerDownLocalPos;
     if (widget.mode == ReaderMode.view &&
         details.pointerCount == 1 &&
         widget.onManualScrollToEvent != null &&
-        ((downPos != null && _hitTestsCursorHandle(downPos)) ||
-            _hitTestsCursorHandle(details.localFocalPoint))) {
+        ((downPos != null && _hitTestsCursor(downPos)) ||
+            _hitTestsCursor(details.localFocalPoint))) {
       _stopAnimations();
       _setInteractionActive(true);
       _isDraggingCursor = true;
@@ -1502,16 +1502,6 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
     ..color = const Color(0xE600E5FF)
     ..strokeWidth = 2.4;
   static final Paint _playheadTickPaint = Paint()..color = const Color(0xD900E5FF);
-  static final Paint _handleGlowPaint = Paint()..color = const Color(0x3800E5FF);
-  static final Paint _handleFillPaint = Paint()..color = const Color(0xE6111722);
-  static final Paint _handleBorderPaint = Paint()
-    ..color = const Color(0xE600E5FF)
-    ..style = PaintingStyle.stroke
-    ..strokeWidth = 1.8;
-  static final Paint _handleGripPaint = Paint()
-    ..color = const Color(0xE680F4FF)
-    ..strokeWidth = 1.4
-    ..strokeCap = StrokeCap.round;
   static final Paint _detectedPillFillPaint = Paint()..color = const Color(0xD8111722);
   static final Paint _detectedPillBorderPaint = Paint()
     ..color = const Color(0xCC00E5FF)
@@ -1727,28 +1717,12 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
               botPt,
               isDragging ? _playheadDraggingHairlinePaint : _playheadHairlinePaint,
             );
-            final handleRadius = isDragging ? 11.0 : 8.5;
-            final handleCenterY = (topPt.dy - 4.0)
-                .clamp(handleRadius + 4.0, math.max(handleRadius + 4.0, size.height - handleRadius - 4.0))
-                .toDouble();
-            final handleCenter = Offset(topPt.dx, handleCenterY);
-            if (isDragging) {
-              canvas.drawCircle(handleCenter, handleRadius + 5.0, _handleGlowPaint);
-            }
-            canvas.drawCircle(handleCenter, handleRadius, _handleFillPaint);
-            canvas.drawCircle(handleCenter, handleRadius, _handleBorderPaint);
-            const gripDx = 2.4;
-            const gripHalfH = 3.6;
-            canvas.drawLine(
-              Offset(topPt.dx - gripDx, handleCenterY - gripHalfH),
-              Offset(topPt.dx - gripDx, handleCenterY + gripHalfH),
-              _handleGripPaint,
-            );
-            canvas.drawLine(
-              Offset(topPt.dx + gripDx, handleCenterY - gripHalfH),
-              Offset(topPt.dx + gripDx, handleCenterY + gripHalfH),
-              _handleGripPaint,
-            );
+            final topTri = Path()
+              ..moveTo(topPt.dx - 5.0, topPt.dy)
+              ..lineTo(topPt.dx + 5.0, topPt.dy)
+              ..lineTo(topPt.dx, topPt.dy + 6.5)
+              ..close();
+            canvas.drawPath(topTri, _playheadTickPaint);
             final botTri = Path()
               ..moveTo(botPt.dx - 5.0, botPt.dy)
               ..lineTo(botPt.dx + 5.0, botPt.dy)

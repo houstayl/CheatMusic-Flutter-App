@@ -477,7 +477,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     return (evScreenX, top, bottom);
   }
 
-  bool _hitTestsCursorHandle(Offset localPos) {
+  bool _hitTestsCursor(Offset localPos) {
     final bounds = _activeCursorScreenBounds();
     if (bounds == null) return false;
     final (evX, top, bottom) = bounds;
@@ -574,8 +574,8 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
 
     final downPos = _lastPointerDownLocalPos;
     if (details.pointerCount == 1 &&
-        ((downPos != null && _hitTestsCursorHandle(downPos)) ||
-            _hitTestsCursorHandle(details.localFocalPoint))) {
+        ((downPos != null && _hitTestsCursor(downPos)) ||
+            _hitTestsCursor(details.localFocalPoint))) {
       _isDraggingCursor = true;
       _wasPinching = false;
       _lastDraggedEventIndex = widget.activeEventIndex;
@@ -831,7 +831,7 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     ..style = PaintingStyle.stroke
     ..strokeWidth = 1.8;
 
-  // Subtle, unobtrusive current-position indicator (thin hairline + draggable top handle + edge tick).
+  // Subtle, unobtrusive current-position indicator (thin hairline + edge ticks).
   static final Paint _playheadHairlinePaint = Paint()
     ..color = const Color(0x5500E5FF)
     ..strokeWidth = 1.4;
@@ -839,16 +839,6 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     ..color = const Color(0xCC00E5FF)
     ..strokeWidth = 2.2;
   static final Paint _playheadTickPaint = Paint()..color = const Color(0xB300E5FF);
-  static final Paint _handleGlowPaint = Paint()..color = const Color(0x3800E5FF);
-  static final Paint _handleFillPaint = Paint()..color = const Color(0xE6111722);
-  static final Paint _handleBorderPaint = Paint()
-    ..color = const Color(0xE600E5FF)
-    ..style = PaintingStyle.stroke
-    ..strokeWidth = 1.8;
-  static final Paint _handleGripPaint = Paint()
-    ..color = const Color(0xE680F4FF)
-    ..strokeWidth = 1.4
-    ..strokeCap = StrokeCap.round;
   static final Paint _detectedPillFillPaint = Paint()..color = const Color(0xD8111722);
   static final Paint _detectedPillBorderPaint = Paint()
     ..color = const Color(0xCC00E5FF)
@@ -1083,44 +1073,20 @@ class _HorizontalStaveStripPainter extends CustomPainter {
         if (evScreenX >= -12 && evScreenX <= size.width + 12) {
           final top = segTops[playheadSegIdx] * zoom - panY;
           final bottom = top + segHeights[playheadSegIdx] * zoom;
-          final canDragHandle = playheadPosition == null && activeEventIndex != null;
-          final isDragging = canDragHandle && camera.isDraggingCursor;
-          final handleCenterY =
-              (top + 11.0).clamp(14.0, math.max(14.0, size.height - 14.0)).toDouble();
+          final isDragging =
+              playheadPosition == null && activeEventIndex != null && camera.isDraggingCursor;
           if (showPlayheadCursor) {
             canvas.drawLine(
               Offset(evScreenX, top),
               Offset(evScreenX, bottom),
               isDragging ? _playheadDraggingHairlinePaint : _playheadHairlinePaint,
             );
-            if (canDragHandle) {
-              final handleRadius = isDragging ? 11.0 : 8.5;
-              final center = Offset(evScreenX, handleCenterY);
-              if (isDragging) {
-                canvas.drawCircle(center, handleRadius + 5.0, _handleGlowPaint);
-              }
-              canvas.drawCircle(center, handleRadius, _handleFillPaint);
-              canvas.drawCircle(center, handleRadius, _handleBorderPaint);
-              const gripDx = 2.4;
-              const gripHalfH = 3.6;
-              canvas.drawLine(
-                Offset(evScreenX - gripDx, handleCenterY - gripHalfH),
-                Offset(evScreenX - gripDx, handleCenterY + gripHalfH),
-                _handleGripPaint,
-              );
-              canvas.drawLine(
-                Offset(evScreenX + gripDx, handleCenterY - gripHalfH),
-                Offset(evScreenX + gripDx, handleCenterY + gripHalfH),
-                _handleGripPaint,
-              );
-            } else {
-              final topTick = Path()
-                ..moveTo(evScreenX - 4, top)
-                ..lineTo(evScreenX + 4, top)
-                ..lineTo(evScreenX, top + 6)
-                ..close();
-              canvas.drawPath(topTick, _playheadTickPaint);
-            }
+            final topTick = Path()
+              ..moveTo(evScreenX - 4, top)
+              ..lineTo(evScreenX + 4, top)
+              ..lineTo(evScreenX, top + 6)
+              ..close();
+            canvas.drawPath(topTick, _playheadTickPaint);
             final botTick = Path()
               ..moveTo(evScreenX - 4, bottom)
               ..lineTo(evScreenX + 4, bottom)
@@ -1149,10 +1115,7 @@ class _HorizontalStaveStripPainter extends CustomPainter {
             final pillLeft = (evScreenX - pillW / 2)
                 .clamp(8.0, math.max(8.0, size.width - pillW - 8.0))
                 .toDouble();
-            final preferredTop = (showPlayheadCursor && canDragHandle)
-                ? handleCenterY + 14.0
-                : top + 10.0;
-            final pillTop = preferredTop
+            final pillTop = (top + 10.0)
                 .clamp(8.0, math.max(8.0, size.height - pillH - 8.0))
                 .toDouble();
             final pillRect = Rect.fromLTWH(pillLeft, pillTop, pillW, pillH);

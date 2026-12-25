@@ -19,23 +19,34 @@ class ComposerCatalogResult {
   });
 }
 
-/// Fetches and caches live composer products directly from Shopify's storefront JSON
-/// (`https://cheatmusic.org/products.json?limit=250`), falling back cleanly to the
-/// cached catalog or bundled [kComposerPacks] when offline.
+/// Fetches and caches live composer products from the CheatMusic Cloudflare Worker
+/// catalog API with 5-minute local TTL caching and `ETag` / `If-None-Match` (`304`)
+/// revalidation, falling back cleanly to the last cached catalog or bundled
+/// [kComposerPacks] when offline.
 class ComposerCatalogService {
   static const String defaultCatalogUrl =
-      'https://cheatmusic.org/products.json?limit=250';
-  static const String _kCacheJsonKey = 'composer_catalog_cache_json_v3';
+      'https://cheatmusic-r2-downloads.cheatmusic-r2-downloads-worker.workers.dev/api/catalog';
+  static const Duration defaultCacheTtl = Duration(minutes: 5);
+
+  static const String _kCacheJsonKey = 'composer_catalog_cache_json_v4';
+  static const String _kCacheEtagKey = 'composer_catalog_cache_etag_v4';
+  static const String _kCacheFetchedAtMsKey = 'composer_catalog_cache_fetched_at_ms_v4';
 
   final Uri catalogUri;
   final http.Client? httpClient;
+  final Duration cacheTtl;
+  final DateTime Function() _now;
 
   ComposerCatalogService({
     Uri? catalogUri,
     this.httpClient,
-  }) : catalogUri = catalogUri ?? Uri.parse(defaultCatalogUrl);
+    this.cacheTtl = defaultCacheTtl,
+    DateTime Function()? now,
+  })  : catalogUri = catalogUri ?? Uri.parse(defaultCatalogUrl),
+        _now = now ?? DateTime.now;
 
-  /// Parse Shopify's `{"products": [...]}` JSON as well as custom `{"composers": [...]}` or `[...]` feeds.
+  /// Parse the Worker API `{"ok": true, "generatedAt": "...", "products": [...]}` JSON
+  /// as well as custom `{"composers": [...]}` or `[...]` feeds.
   static ({List<ComposerPack> packs, String? updatedAt})? parseCatalogJson(
     String rawJson, {
     String storeBaseUrl = 'https://cheatmusic.org',
@@ -43,19 +54,20 @@ class ComposerCatalogService {
     try {
       final decoded = jsonDecode(rawJson);
 
-      // 1. Shopify storefront `/products.json` format: `{"products": [...]}`
+      // 1. Cloudflare Worker `/api/catalog` format: `{"ok": true, "products": [...]}`
       if (decoded is Map<String, dynamic> && decoded['products'] is List) {
+        if (decoded['ok'] == false) return null;
         final rawProducts = decoded['products'] as List;
         final packs = <ComposerPack>[];
         final seenIds = <String>{};
-        String? latestUpdated;
+        String? latestUpdated = decoded['generatedAt'] as String?;
         for (final item in rawProducts) {
           if (item is! Map<String, dynamic>) continue;
-          final upd = item['updated_at'] as String?;
+          final upd = (item['updatedAt'] ?? item['updated_at']) as String?;
           if (upd != null && (latestUpdated == null || upd.compareTo(latestUpdated) > 0)) {
             latestUpdated = upd;
           }
-          final pack = ComposerPack.fromShopifyProduct(item, storeBaseUrl: storeBaseUrl);
+          final pack = ComposerPack.fromCatalogProduct(item, storeBaseUrl: storeBaseUrl);
           if (pack != null && seenIds.add(pack.id)) {
             packs.add(pack);
           }
@@ -95,15 +107,13 @@ class ComposerCatalogService {
     }
   }
 
-  String get _storeBaseUrl => '${catalogUri.scheme}://${catalogUri.host}';
-
   /// Return the last cached remote catalog if valid, otherwise the bundled 36-composer fallback.
   Future<ComposerCatalogResult> loadCachedOrBundled() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final cachedJson = prefs.getString(_kCacheJsonKey);
       if (cachedJson != null && cachedJson.isNotEmpty) {
-        final parsed = parseCatalogJson(cachedJson, storeBaseUrl: _storeBaseUrl);
+        final parsed = parseCatalogJson(cachedJson);
         if (parsed != null) {
           return ComposerCatalogResult(
             packs: parsed.packs,
@@ -120,24 +130,78 @@ class ComposerCatalogService {
     );
   }
 
-  /// Fetch the latest Shopify products JSON from [catalogUri], cache it locally on success,
-  /// and fall back gracefully to cached/bundled data if unreachable or invalid.
+  /// Fetch the catalog from [catalogUri] using local 5-minute TTL caching and
+  /// `ETag` / `If-None-Match` (`304 Not Modified`) revalidation.
+  ///
+  /// When [forceRefresh] is `false` and the local cache is fresher than [cacheTtl],
+  /// returns the cached catalog without making a network request.
+  /// Falls back gracefully to the last cached catalog or bundled [kComposerPacks] on error.
   Future<ComposerCatalogResult> fetchRemote({
     Duration timeout = const Duration(seconds: 8),
+    bool forceRefresh = false,
   }) async {
+    SharedPreferences? prefs;
+    ({List<ComposerPack> packs, String? updatedAt})? cachedParsed;
+    String? storedEtag;
+    int? fetchedAtMs;
+
+    try {
+      prefs = await SharedPreferences.getInstance();
+      final cachedJson = prefs.getString(_kCacheJsonKey);
+      storedEtag = prefs.getString(_kCacheEtagKey);
+      fetchedAtMs = prefs.getInt(_kCacheFetchedAtMsKey);
+      if (cachedJson != null && cachedJson.isNotEmpty) {
+        cachedParsed = parseCatalogJson(cachedJson);
+      }
+    } catch (_) {}
+
+    final nowMs = _now().millisecondsSinceEpoch;
+    if (!forceRefresh &&
+        cachedParsed != null &&
+        fetchedAtMs != null &&
+        nowMs - fetchedAtMs < cacheTtl.inMilliseconds) {
+      return ComposerCatalogResult(
+        packs: cachedParsed.packs,
+        source: ComposerCatalogSource.cached,
+        updatedAt: cachedParsed.updatedAt,
+      );
+    }
+
     final ownedClient = httpClient == null;
     final client = httpClient ?? http.Client();
     try {
-      final response = await client.get(
-        catalogUri,
-        headers: const {'Accept': 'application/json'},
-      ).timeout(timeout);
+      final headers = <String, String>{
+        'Accept': 'application/json',
+        if (cachedParsed != null && storedEtag != null && storedEtag.isNotEmpty)
+          'If-None-Match': storedEtag,
+      };
+      final response = await client.get(catalogUri, headers: headers).timeout(timeout);
+
+      if (response.statusCode == 304 && cachedParsed != null) {
+        try {
+          await prefs?.setInt(_kCacheFetchedAtMsKey, nowMs);
+          final freshEtag = response.headers['etag']?.trim();
+          if (freshEtag != null && freshEtag.isNotEmpty) {
+            await prefs?.setString(_kCacheEtagKey, freshEtag);
+          }
+        } catch (_) {}
+        return ComposerCatalogResult(
+          packs: cachedParsed.packs,
+          source: ComposerCatalogSource.remote,
+          updatedAt: cachedParsed.updatedAt,
+        );
+      }
+
       if (response.statusCode == 200 && response.body.isNotEmpty) {
-        final parsed = parseCatalogJson(response.body, storeBaseUrl: _storeBaseUrl);
+        final parsed = parseCatalogJson(response.body);
         if (parsed != null) {
           try {
-            final prefs = await SharedPreferences.getInstance();
-            await prefs.setString(_kCacheJsonKey, response.body);
+            await prefs?.setString(_kCacheJsonKey, response.body);
+            await prefs?.setInt(_kCacheFetchedAtMsKey, nowMs);
+            final etag = response.headers['etag']?.trim();
+            if (etag != null && etag.isNotEmpty) {
+              await prefs?.setString(_kCacheEtagKey, etag);
+            }
           } catch (_) {}
           return ComposerCatalogResult(
             packs: parsed.packs,
@@ -154,5 +218,45 @@ class ComposerCatalogService {
       }
     }
     return loadCachedOrBundled();
+  }
+
+  /// Fetch a single product by Shopify handle via `/api/catalog?handle=<handle>`.
+  /// Returns `null` if not found (HTTP 404) or unreachable.
+  Future<ComposerPack?> fetchProduct(
+    String handle, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final trimmed = handle.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = catalogUri.replace(
+      queryParameters: {
+        ...catalogUri.queryParameters,
+        'handle': trimmed,
+      },
+    );
+    final ownedClient = httpClient == null;
+    final client = httpClient ?? http.Client();
+    try {
+      final response = await client
+          .get(uri, headers: const {'Accept': 'application/json'})
+          .timeout(timeout);
+      if (response.statusCode == 200 && response.body.isNotEmpty) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic> &&
+            decoded['ok'] != false &&
+            decoded['product'] is Map<String, dynamic>) {
+          return ComposerPack.fromCatalogProduct(
+            decoded['product'] as Map<String, dynamic>,
+          );
+        }
+      }
+    } catch (_) {
+      return null;
+    } finally {
+      if (ownedClient) {
+        client.close();
+      }
+    }
+    return null;
   }
 }

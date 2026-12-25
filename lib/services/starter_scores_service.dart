@@ -66,7 +66,7 @@ class StarterScoresService {
 
       await prefs.setBool(_kSeededKey, true);
       if (settings.rootDirectories.isEmpty || force) {
-        await settings.addRootDirectory(starterDir.path);
+        await settings.addRootDirectory(starterDir.path, userSelected: false);
       }
       return starterDir.path;
     } catch (_) {

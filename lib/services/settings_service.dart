@@ -8,6 +8,7 @@ import '../models/practice_section.dart';
 /// Persisted user settings, library roots, recents, favorites, and color scheme state.
 class AppSettings extends ChangeNotifier {
   static const _kRootDirs = 'root_directories';
+  static const _kHasSelectedUserRoot = 'has_selected_user_root_directory';
   static const _kRecentFiles = 'recent_files';
   static const _kFavoriteFiles = 'favorite_files';
   static const _kSchemeId = 'active_scheme_id';
@@ -29,6 +30,7 @@ class AppSettings extends ChangeNotifier {
   SharedPreferences? _prefs;
 
   List<String> _rootDirectories = [];
+  bool _hasSelectedUserRootDirectory = false;
   List<String> _recentFiles = [];
   Set<String> _favoriteFiles = {};
   String _activeSchemeId = 'default';
@@ -48,6 +50,7 @@ class AppSettings extends ChangeNotifier {
   Map<String, List<PracticeSection>> _savedPracticeSections = {};
 
   List<String> get rootDirectories => List.unmodifiable(_rootDirectories);
+  bool get hasSelectedUserRootDirectory => _hasSelectedUserRootDirectory;
   List<String> get recentFiles => List.unmodifiable(_recentFiles);
   Set<String> get favoriteFiles => Set.unmodifiable(_favoriteFiles);
   String get activeSchemeId => _activeSchemeId;
@@ -93,6 +96,14 @@ class AppSettings extends ChangeNotifier {
   Future<void> load() async {
     _prefs = await SharedPreferences.getInstance();
     _rootDirectories = _prefs!.getStringList(_kRootDirs) ?? [];
+    final savedUserRootFlag = _prefs!.getBool(_kHasSelectedUserRoot) ?? false;
+    final hasCustomRoot = _rootDirectories.any(
+      (d) =>
+          !d.endsWith('/Starter Scores') &&
+          !d.endsWith('\\Starter Scores') &&
+          d != 'Starter Scores',
+    );
+    _hasSelectedUserRootDirectory = savedUserRootFlag || hasCustomRoot;
     _recentFiles = _prefs!.getStringList(_kRecentFiles) ?? [];
     _favoriteFiles = (_prefs!.getStringList(_kFavoriteFiles) ?? []).toSet();
     final savedScheme = _prefs!.getString(_kSchemeId) ?? 'default';
@@ -147,12 +158,21 @@ class AppSettings extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> addRootDirectory(String path) async {
+  Future<void> addRootDirectory(String path, {bool userSelected = true}) async {
     final normalized = path.trim();
     if (normalized.isEmpty) return;
+    bool changed = false;
     if (!_rootDirectories.contains(normalized)) {
       _rootDirectories = [..._rootDirectories, normalized];
       await _prefs?.setStringList(_kRootDirs, _rootDirectories);
+      changed = true;
+    }
+    if (userSelected && !_hasSelectedUserRootDirectory) {
+      _hasSelectedUserRootDirectory = true;
+      await _prefs?.setBool(_kHasSelectedUserRoot, true);
+      changed = true;
+    }
+    if (changed) {
       notifyListeners();
     }
   }

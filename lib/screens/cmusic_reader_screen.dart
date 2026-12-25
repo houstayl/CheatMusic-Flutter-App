@@ -68,6 +68,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   int? _scrubbingPage;
   bool _isActivelyScrolling = false;
   bool _hudVisible = true;
+  bool _hideBottomOverlayBar = false;
   bool _fullScreen = false;
 
   // Stave Focus, Horizontal Stave Strip & Audio Control state
@@ -87,7 +88,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   bool _pickingSectionStart = false;
   bool _pickingSectionEnd = false;
   StripPosition? _draftSectionStart;
-  bool _stripControlsExpanded = false;
   late final MusicFollowService _musicFollowService;
   late final AudioSyncService _audioSyncService;
   String? _lastShownMusicFollowError;
@@ -417,13 +417,16 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         _currentStripIndex = targetPos.segmentIndex;
         _currentPage = _stripSegments[targetPos.segmentIndex].pageIndex;
         _pendingHorizontalPosition = targetPos;
+        _isActivelyScrolling = false;
         _preloadAround(_currentPage, bakeNow: true);
       }
+      _isActivelyScrolling = false;
     }
 
     final contNow = widget.settings.continuousScroll;
     if (contNow != _lastContinuousScrollEnabled) {
       _lastContinuousScrollEnabled = contNow;
+      _isActivelyScrolling = false;
       if (!widget.settings.horizontalStaveStrip) {
         if (contNow) {
           _pendingVerticalAnchor = (_currentPage, 0.0);
@@ -488,7 +491,16 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     final session = _session;
     if (session == null) return;
     if (pageIndex < 0 || pageIndex >= session.document.pages.length) return;
-    if (_baseImages.containsKey(pageIndex) || _decodingPages.contains(pageIndex)) return;
+    if (_baseImages.containsKey(pageIndex)) {
+      if (widget.settings.colorsEnabled &&
+          !_bakedImages.containsKey(pageIndex) &&
+          _scrubbingPage == null &&
+          !_isActivelyScrolling) {
+        unawaited(_drainBakeQueue());
+      }
+      return;
+    }
+    if (_decodingPages.contains(pageIndex)) return;
 
     _decodingPages.add(pageIndex);
     try {
@@ -547,8 +559,9 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     } catch (_) {}
   }
 
-  /// Serialize GPU color baking 1 page at a time, prioritizing `_currentPage` first,
-  /// pausing while fingers are scrolling/scrubbing so touch frames stay at 60-120 FPS.
+  /// Serialize GPU color baking 1 page at a time, prioritizing `_currentPage` and its
+  /// neighbors first, then any other decoded visible page, pausing while fingers are
+  /// actively scrolling/scrubbing so touch frames stay at 60–120 FPS.
   Future<void> _drainBakeQueue() async {
     if (_bakeQueueRunning) return;
     _bakeQueueRunning = true;
@@ -572,19 +585,37 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             break;
           }
         }
+        // Also bake any other decoded page (e.g. a page visible further ahead on a wide strip).
+        if (target == null) {
+          for (final idx in _baseImages.keys) {
+            if (idx >= 0 && idx < total && !_bakedImages.containsKey(idx)) {
+              target = idx;
+              break;
+            }
+          }
+        }
         if (target == null) break;
 
         final sigAtStart = _bakedSchemeSignature;
-        final baseImg = _baseImages[target]!;
-        final baked = await SheetMusicPainter.bakeColoredPage(
-          baseImg,
-          session.document.pages[target],
-          widget.settings.activeScheme,
-        );
+        final baseImg = _baseImages[target];
+        if (baseImg == null) continue;
+        ui.Image? baked;
+        try {
+          baked = await SheetMusicPainter.bakeColoredPage(
+            baseImg,
+            session.document.pages[target],
+            widget.settings.activeScheme,
+          );
+        } catch (_) {
+          // Skip a transient bake failure without halting baking for remaining pages.
+          await Future<void>.delayed(const Duration(milliseconds: 24));
+          continue;
+        }
         if (!mounted || sigAtStart != _bakedSchemeSignature || !_baseImages.containsKey(target)) {
           baked.dispose();
           continue;
         }
+        _bakedImages[target]?.dispose();
         _bakedImages[target] = baked;
         _imageVersion.value++;
         if (!widget.settings.continuousScroll && mounted) setState(() {});
@@ -599,7 +630,18 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     if (!widget.settings.colorsEnabled) {
       return _baseImages[pageIndex];
     }
-    return _bakedImages[pageIndex] ?? _baseImages[pageIndex];
+    final baked = _bakedImages[pageIndex];
+    if (baked != null) return baked;
+    final base = _baseImages[pageIndex];
+    if (base != null &&
+        !_bakeQueueRunning &&
+        _scrubbingPage == null &&
+        !_isActivelyScrolling) {
+      scheduleMicrotask(() {
+        if (mounted) unawaited(_drainBakeQueue());
+      });
+    }
+    return base;
   }
 
   void _preloadAround(int centerPage, {bool bakeNow = true}) {
@@ -645,7 +687,12 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
 
   void _toggleHud() {
     if (_mode != ReaderMode.view) return;
-    setState(() => _hudVisible = !_hudVisible);
+    setState(() {
+      _hudVisible = !_hudVisible;
+      if (_hudVisible) {
+        _hideBottomOverlayBar = false;
+      }
+    });
   }
 
   bool _isTwoPageSpread(BuildContext context) {
@@ -1068,6 +1115,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       builder: (_) => DisplaySettingsSheet(
         settings: widget.settings,
         showReaderControls: true,
+        isMicFollowActive: _musicFollowService.isActive,
       ),
     );
   }
@@ -1093,6 +1141,43 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
   }
 
   void _stepStave(int delta) {
+    if (_isHalfPageTurnActive(context) && _stripSegments.isNotEmpty) {
+      final nextState = _verticalViewportKey.currentState?.stepHalfPage(
+        delta,
+        animate: true,
+        fallbackStaveIndex: _currentStaveIndex,
+      );
+      if (nextState != null) {
+        final primarySegIdx =
+            (delta >= 0 ? nextState.leftStaveIndex : nextState.rightStaveIndex)
+                .clamp(0, _stripSegments.length - 1);
+        final leftPage = _stripSegments[nextState.leftStaveIndex].pageIndex;
+        final rightPage = _stripSegments[nextState.rightStaveIndex].pageIndex;
+        final primaryPage = _stripSegments[primarySegIdx].pageIndex;
+        setState(() {
+          _currentStripIndex = primarySegIdx;
+          _currentStaveIndex = primarySegIdx.clamp(0, math.max(0, _staveAreas.length - 1));
+          _currentPage = primaryPage;
+        });
+        _preloadAround(primaryPage, bakeNow: true);
+        if (leftPage != primaryPage) unawaited(_ensureBaseDecoded(leftPage));
+        if (rightPage != primaryPage) unawaited(_ensureBaseDecoded(rightPage));
+        if (_musicFollowService.isActive && _scoreTimeline.isNotEmpty) {
+          final curEv = _musicFollowService.currentEvent;
+          final onVisibleHalf = curEv != null &&
+              (curEv.segmentIndex == nextState.leftStaveIndex ||
+                  curEv.segmentIndex == nextState.rightStaveIndex);
+          if (!onVisibleHalf) {
+            final firstOnTarget = _scoreTimeline.indexWhere((e) => e.segmentIndex == primarySegIdx);
+            if (firstOnTarget >= 0) {
+              _musicFollowService.syncToEventIndex(firstOnTarget);
+            }
+          }
+        }
+        _imageVersion.value++;
+        return;
+      }
+    }
     if (_staveAreas.isEmpty) {
       _stepPage(delta);
       return;
@@ -1312,23 +1397,67 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     setState(() => _sectionLoopCount++);
   }
 
+  bool _isHalfPageTurnActive(BuildContext context) {
+    return widget.settings.halfPageTurn &&
+        widget.settings.staveFocusMode &&
+        !widget.settings.horizontalStaveStrip &&
+        widget.settings.continuousScroll &&
+        _mode == ReaderMode.view &&
+        _isLandscape(context);
+  }
+
   void _handleMusicEventTracked(ScoreBeatEvent event) {
     if (!mounted) return;
     final inStrip = widget.settings.horizontalStaveStrip;
     final inVertical = !inStrip && widget.settings.continuousScroll;
     if (!inStrip && !inVertical) return;
 
-    if (event.segmentIndex != _currentStripIndex || event.pageIndex != _currentPage) {
+    final movedPosition =
+        event.segmentIndex != _currentStripIndex || event.pageIndex != _currentPage;
+    if (movedPosition) {
       setState(() {
         _currentStripIndex = event.segmentIndex.clamp(0, math.max(0, _stripSegments.length - 1));
         _currentPage = event.pageIndex;
       });
-      _preloadAround(event.pageIndex, bakeNow: true);
     }
+
+    // Drive viewport scroll first so any interrupted manual fling releases `_isActivelyScrolling`
+    // before `_preloadAround` / `_drainBakeQueue` runs.
     if (inStrip) {
       _stripViewportKey.currentState?.scrollToEvent(event, animate: true);
+      if (movedPosition ||
+          (widget.settings.colorsEnabled && !_bakedImages.containsKey(event.pageIndex))) {
+        _preloadAround(event.pageIndex, bakeNow: true);
+      }
+      // Proactively decode & bake the next page whenever playing on the last stave of a page.
+      final nextSegIdx = event.segmentIndex + 1;
+      if (nextSegIdx >= 0 && nextSegIdx < _stripSegments.length) {
+        final nextPage = _stripSegments[nextSegIdx].pageIndex;
+        if (nextPage != event.pageIndex &&
+            (!_baseImages.containsKey(nextPage) ||
+                (widget.settings.colorsEnabled && !_bakedImages.containsKey(nextPage)))) {
+          unawaited(_ensureBaseDecoded(nextPage));
+        }
+      }
+    } else if (_isHalfPageTurnActive(context)) {
+      _verticalViewportKey.currentState?.applyHalfPageForEvent(event, animate: true);
+      if (movedPosition) {
+        _preloadAround(event.pageIndex, bakeNow: true);
+      }
+      final halfState = _verticalViewportKey.currentState?.halfPageTurnState;
+      if (halfState != null &&
+          halfState.leftStaveIndex >= 0 &&
+          halfState.leftStaveIndex < _stripSegments.length) {
+        final leftPage = _stripSegments[halfState.leftStaveIndex].pageIndex;
+        if (leftPage != event.pageIndex) {
+          _preloadAround(leftPage, bakeNow: true);
+        }
+      }
     } else {
       _verticalViewportKey.currentState?.scrollToEvent(event, _stripSegments, animate: true);
+      if (movedPosition) {
+        _preloadAround(event.pageIndex, bakeNow: true);
+      }
     }
     _imageVersion.value++;
   }
@@ -1396,6 +1525,12 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     if (mounted && _musicFollowService.isActive && startIdx < _scoreTimeline.length) {
       if (widget.settings.horizontalStaveStrip) {
         _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+      } else if (_isHalfPageTurnActive(context)) {
+        _verticalViewportKey.currentState?.applyHalfPageForEvent(
+          _scoreTimeline[startIdx],
+          animate: true,
+          resetToSingle: true,
+        );
       } else {
         _verticalViewportKey.currentState?.scrollToEvent(
           _scoreTimeline[startIdx],
@@ -1460,6 +1595,12 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     if (mounted && _musicFollowService.isMidiActive && startIdx < _scoreTimeline.length) {
       if (widget.settings.horizontalStaveStrip) {
         _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+      } else if (_isHalfPageTurnActive(context)) {
+        _verticalViewportKey.currentState?.applyHalfPageForEvent(
+          _scoreTimeline[startIdx],
+          animate: true,
+          resetToSingle: true,
+        );
       } else {
         _verticalViewportKey.currentState?.scrollToEvent(
           _scoreTimeline[startIdx],
@@ -1594,16 +1735,25 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       loopStartIndex: loopBounds?.$1,
       loopEndIndex: loopBounds?.$2,
     );
-    if (mounted && started && startIdx < _scoreTimeline.length) {
-      if (widget.settings.horizontalStaveStrip) {
-        _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
-      } else {
-        _verticalViewportKey.currentState?.scrollToEvent(
-          _scoreTimeline[startIdx],
-          _stripSegments,
-          animate: true,
-          forceCenter: true,
-        );
+    if (mounted && started) {
+      setState(() => _hideBottomOverlayBar = false);
+      if (startIdx < _scoreTimeline.length) {
+        if (widget.settings.horizontalStaveStrip) {
+          _stripViewportKey.currentState?.scrollToEvent(_scoreTimeline[startIdx], animate: true);
+        } else if (_isHalfPageTurnActive(context)) {
+          _verticalViewportKey.currentState?.applyHalfPageForEvent(
+            _scoreTimeline[startIdx],
+            animate: true,
+            resetToSingle: true,
+          );
+        } else {
+          _verticalViewportKey.currentState?.scrollToEvent(
+            _scoreTimeline[startIdx],
+            _stripSegments,
+            animate: true,
+            forceCenter: true,
+          );
+        }
       }
     }
   }
@@ -1630,6 +1780,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       await widget.settings.setHorizontalStaveStrip(true);
     }
 
+    setState(() => _hideBottomOverlayBar = false);
     final ok = await _audioSyncService.loadAndAlignAudio(
       audioPath: pickedPath,
       timeline: _scoreTimeline,
@@ -1863,8 +2014,10 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
     if (event is! KeyDownEvent) return;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowDown ||
         key == LogicalKeyboardKey.pageDown ||
-        key == LogicalKeyboardKey.space) {
+        key == LogicalKeyboardKey.space ||
+        key == LogicalKeyboardKey.enter) {
       if (widget.settings.horizontalStaveStrip) {
         _stepStripSegment(1);
       } else if (widget.settings.staveFocusMode) {
@@ -1873,6 +2026,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         _stepPage(1);
       }
     } else if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowUp ||
         key == LogicalKeyboardKey.pageUp) {
       if (widget.settings.horizontalStaveStrip) {
         _stepStripSegment(-1);
@@ -1990,39 +2144,54 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
                           ),
 
                         // Bottom HUD bar (hidden while phone EditInspector is open)
-                        if (doc != null)
+                        if (doc != null) ...[
                           Positioned(
                             bottom: 0,
                             left: 0,
                             right: 0,
                             child: IgnorePointer(
                               ignoring: !showBottomBar &&
-                                  !_audioSyncService.hasAudio &&
-                                  !_musicFollowService.isRecording,
+                                  !(!_hideBottomOverlayBar &&
+                                      _mode == ReaderMode.view &&
+                                      (_audioSyncService.hasAudio ||
+                                          _musicFollowService.isRecording)),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  if (_musicFollowService.isRecording && _mode == ReaderMode.view)
+                                  if (_musicFollowService.isRecording &&
+                                      _mode == ReaderMode.view &&
+                                      !_hideBottomOverlayBar)
                                     SightReadRecordBar(
                                       recordingDurationMs: _musicFollowService.recordingDurationMs,
                                       flaggedErrorCount: _musicFollowService.flaggedErrorCount,
                                       showBoxes: widget.settings.showPlayedNoteBoxes,
                                       showCursor: widget.settings.showPlayheadCursor,
+                                      showCursorNotes: widget.settings.showCursorDetectedNotes,
+                                      safeAreaBottom: !showBottomBar && !_audioSyncService.hasAudio,
                                       onStopAndSave: () => unawaited(_toggleSightReadRecording()),
                                       onFlagError: () {
                                         HapticFeedback.lightImpact();
                                         _musicFollowService.flagDiagnosticError();
                                       },
+                                      onHide: () => setState(() {
+                                        _hideBottomOverlayBar = true;
+                                        _hudVisible = false;
+                                      }),
                                       onToggleBoxes: (v) =>
                                           unawaited(widget.settings.setShowPlayedNoteBoxes(v)),
                                       onToggleCursor: (v) =>
                                           unawaited(widget.settings.setShowPlayheadCursor(v)),
+                                      onToggleCursorNotes: (v) =>
+                                          unawaited(widget.settings.setShowCursorDetectedNotes(v)),
                                     ),
-                                  if (_audioSyncService.hasAudio && _mode == ReaderMode.view)
+                                  if (_audioSyncService.hasAudio &&
+                                      _mode == ReaderMode.view &&
+                                      !_hideBottomOverlayBar)
                                     AudioSyncOverlayBar(
                                       service: _audioSyncService,
                                       showBoxes: widget.settings.showPlayedNoteBoxes,
                                       showCursor: widget.settings.showPlayheadCursor,
+                                      safeAreaBottom: !showBottomBar,
                                       onToggleBoxes: (v) =>
                                           unawaited(widget.settings.setShowPlayedNoteBoxes(v)),
                                       onToggleCursor: (v) =>
@@ -2034,7 +2203,14 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
                                           unawaited(_audioSyncService.setPlaybackSpeed(speed)),
                                       onExportVideo: () => unawaited(_openVideoExportSheet()),
                                       onPickAudio: () => unawaited(_pickAndLoadAudio()),
-                                      onClose: () => unawaited(_audioSyncService.unload()),
+                                      onHide: () => setState(() {
+                                        _hideBottomOverlayBar = true;
+                                        _hudVisible = false;
+                                      }),
+                                      onClose: () {
+                                        setState(() => _hideBottomOverlayBar = false);
+                                        unawaited(_audioSyncService.unload());
+                                      },
                                     ),
                                   IgnorePointer(
                                     ignoring: !showBottomBar,
@@ -2051,6 +2227,62 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
                               ),
                             ),
                           ),
+                          if (_hideBottomOverlayBar &&
+                              _mode == ReaderMode.view &&
+                              (_musicFollowService.isRecording || _audioSyncService.hasAudio))
+                            Positioned(
+                              right: 8,
+                              bottom: 8,
+                              child: SafeArea(
+                                top: false,
+                                left: false,
+                                child: Material(
+                                  color: Colors.transparent,
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(16),
+                                    onTap: () => setState(() => _hideBottomOverlayBar = false),
+                                    child: Tooltip(
+                                      message: 'Show Bottom Bar',
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 8,
+                                          vertical: 4,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0x66141A22),
+                                          borderRadius: BorderRadius.circular(16),
+                                          border: Border.all(
+                                            color: Colors.white.withValues(alpha: 0.25),
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Container(
+                                              width: 6,
+                                              height: 6,
+                                              decoration: BoxDecoration(
+                                                color: _musicFollowService.isRecording
+                                                    ? const Color(0xFFFF5252)
+                                                    : const Color(0xFF00E5FF),
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            const Icon(
+                                              Icons.keyboard_arrow_up_rounded,
+                                              size: 16,
+                                              color: Colors.white70,
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
 
                         // Floating EditInspector: overlays opposite edge on wide screens
                         // (left side if editing on right, right side if editing on left)
@@ -2151,6 +2383,9 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             _audioSyncService.hasAudio ? _audioSyncService.currentPlayheadPosition : null,
         showPlayedNoteBoxes: widget.settings.showPlayedNoteBoxes,
         showPlayheadCursor: widget.settings.showPlayheadCursor,
+        showCursorDetectedNotes: widget.settings.showCursorDetectedNotes,
+        detectedNotesLabel:
+            _musicFollowService.isActive ? _musicFollowService.detectedPitchLabel : '',
         matchedEventIndices: _audioSyncService.hasAudio
             ? _audioSyncService.playedEventIndices
             : _musicFollowService.matchedEventIndices,
@@ -2194,6 +2429,7 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         mode: _mode,
         autoCenter: widget.settings.autoCenterByBarlines,
         staveFocusMode: widget.settings.staveFocusMode && _mode == ReaderMode.view,
+        halfPageTurnActive: _isHalfPageTurnActive(context),
         activeFocusArea: _activeFocusArea,
         selectedPageIndex: _selectedPageIndex,
         selectedFeature: _selectedFeature,
@@ -2204,6 +2440,9 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             : null,
         showPlayedNoteBoxes: widget.settings.showPlayedNoteBoxes,
         showPlayheadCursor: widget.settings.showPlayheadCursor,
+        showCursorDetectedNotes: widget.settings.showCursorDetectedNotes,
+        detectedNotesLabel:
+            _musicFollowService.isActive ? _musicFollowService.detectedPitchLabel : '',
         matchedEventIndices: _musicFollowService.matchedEventIndices,
         skippedEventIndices: _musicFollowService.skippedEventIndices,
         initialPageIndex: _pendingVerticalAnchor?.$1,
@@ -2460,6 +2699,11 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       ),
     );
 
+    final midiCount = _musicFollowService.connectedMidiDevices.length;
+    final hasTopMenuActive = _musicFollowService.isMidiActive ||
+        _musicFollowService.isRecording ||
+        _audioSyncService.hasAudio;
+
     final rightControls = <Widget>[
       IconButton(
         tooltip: 'Display & Color Scheme',
@@ -2478,6 +2722,150 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         ),
         onPressed: () => _setFullScreen(!_fullScreen),
       ),
+      if (_mode == ReaderMode.view)
+        PopupMenuButton<String>(
+          tooltip: 'More Options',
+          padding: EdgeInsets.zero,
+          onSelected: (value) {
+            switch (value) {
+              case 'midi':
+                unawaited(_toggleMidiFollow());
+              case 'record':
+                unawaited(_toggleSightReadRecording());
+              case 'audio':
+                unawaited(_pickAndLoadAudio());
+              case 'video':
+                unawaited(_openVideoExportSheet());
+              case 'toggle_bottom_overlay':
+                setState(() {
+                  _hideBottomOverlayBar = !_hideBottomOverlayBar;
+                  if (_hideBottomOverlayBar) {
+                    _hudVisible = false;
+                  }
+                });
+            }
+          },
+          itemBuilder: (context) => [
+            PopupMenuItem<String>(
+              value: 'midi',
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.piano_rounded,
+                    size: 18,
+                    color: _musicFollowService.isMidiActive
+                        ? const Color(0xFF00E5FF)
+                        : null,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      _musicFollowService.isMidiActive && midiCount > 0
+                          ? 'MIDI ($midiCount)'
+                          : 'MIDI',
+                    ),
+                  ),
+                  if (_musicFollowService.isMidiActive)
+                    const Icon(Icons.check_rounded, size: 16, color: Color(0xFF00E5FF)),
+                ],
+              ),
+            ),
+            PopupMenuItem<String>(
+              value: 'record',
+              child: Row(
+                children: [
+                  Icon(
+                    _musicFollowService.isRecording
+                        ? Icons.stop_circle_rounded
+                        : Icons.fiber_manual_record_rounded,
+                    size: 18,
+                    color: _musicFollowService.isRecording
+                        ? const Color(0xFFFF5252)
+                        : const Color(0xCCFF6B6B),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(_musicFollowService.isRecording ? 'Stop Rec' : 'Record'),
+                  ),
+                  if (_musicFollowService.isRecording)
+                    const Icon(Icons.check_rounded, size: 16, color: Color(0xFFFF5252)),
+                ],
+              ),
+            ),
+            PopupMenuItem<String>(
+              value: 'audio',
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.audiotrack_rounded,
+                    size: 18,
+                    color: _audioSyncService.hasAudio ? const Color(0xFF00E5FF) : null,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(_audioSyncService.hasAudio ? 'Change Audio' : 'Import Audio'),
+                  ),
+                  if (_audioSyncService.hasAudio)
+                    const Icon(Icons.check_rounded, size: 16, color: Color(0xFF00E5FF)),
+                ],
+              ),
+            ),
+            const PopupMenuItem<String>(
+              value: 'video',
+              child: Row(
+                children: [
+                  Icon(Icons.videocam_outlined, size: 18),
+                  SizedBox(width: 10),
+                  Expanded(child: Text('Export Video with Audio')),
+                ],
+              ),
+            ),
+            if (_musicFollowService.isRecording || _audioSyncService.hasAudio)
+              PopupMenuItem<String>(
+                value: 'toggle_bottom_overlay',
+                child: Row(
+                  children: [
+                    Icon(
+                      _hideBottomOverlayBar
+                          ? Icons.visibility_rounded
+                          : Icons.visibility_off_rounded,
+                      size: 18,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        _hideBottomOverlayBar ? 'Show Bottom Bar' : 'Hide Bottom Bar',
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+          child: Padding(
+            padding: const EdgeInsets.all(8),
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                const Icon(Icons.more_vert_rounded, color: Colors.white),
+                if (hasTopMenuActive)
+                  Positioned(
+                    top: -1,
+                    right: -1,
+                    child: Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: _musicFollowService.isRecording
+                            ? const Color(0xFFFF5252)
+                            : const Color(0xFF00E5FF),
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
     ];
 
     return Container(
@@ -2565,43 +2953,89 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
         _stripSegments.isNotEmpty;
     final focusArea = inStripMode ? null : _activeFocusArea;
     final inStaveFocus = focusArea != null;
-    final isCompact = MediaQuery.sizeOf(context).width < (inStripMode ? 900 : 1120);
+    final isCompact = MediaQuery.sizeOf(context).width < 1120;
     final safeStripIdx = inStripMode
         ? _currentStripIndex.clamp(0, _stripSegments.length - 1)
         : 0;
+    final transparentOverlay = _audioSyncService.isPlaying || _musicFollowService.isRecording;
+    final halfPageActive = !inStripMode && _isHalfPageTurnActive(context);
+    final halfState = halfPageActive
+        ? _verticalViewportKey.currentState?.halfPageTurnState
+        : null;
+    final canStepHalfPrev = halfState != null
+        ? (halfState.leftStaveIndex > 0 || halfState.rightStaveIndex > 0)
+        : _currentStaveIndex > 0;
+    final canStepHalfNext = halfState != null
+        ? (halfState.leftStaveIndex < _stripSegments.length - 1 ||
+            halfState.rightStaveIndex < _stripSegments.length - 1)
+        : _currentStaveIndex < _staveAreas.length - 1;
     final statusLabel = inStripMode
         ? 'Stave ${safeStripIdx + 1}/${_stripSegments.length} • P${_stripSegments[safeStripIdx].pageIndex + 1}'
-        : inStaveFocus
-            ? 'Row ${focusArea.rowIndex + 1}/${focusArea.rowsOnPage} • P${focusArea.pageIndex + 1}'
-            : 'Page ${_currentPage + 1} of $total';
+        : (halfState != null && halfState.isSplit)
+            ? 'Half S${halfState.leftStaveIndex + 1} | S${halfState.rightStaveIndex + 1} • P${_currentPage + 1}'
+            : inStaveFocus
+                ? 'Row ${focusArea.rowIndex + 1}/${focusArea.rowsOnPage} • P${focusArea.pageIndex + 1}'
+                : 'Page ${_currentPage + 1} of $total';
+
+    Widget buildStatusLabel({bool ellipsize = false}) {
+      final text = Text(
+        statusLabel,
+        maxLines: ellipsize ? 1 : null,
+        overflow: ellipsize ? TextOverflow.ellipsis : null,
+        style: const TextStyle(
+          color: Colors.white,
+          fontWeight: FontWeight.w500,
+          fontSize: 12,
+        ),
+      );
+      if (!transparentOverlay) return text;
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: const Color(0x80141A22),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: text,
+      );
+    }
+
+    final navBtnStyle = transparentOverlay
+        ? IconButton.styleFrom(backgroundColor: const Color(0x78141A22))
+        : null;
 
     final prevBtn = IconButton(
       tooltip: inStripMode
           ? 'Previous Stave'
-          : inStaveFocus
-              ? 'Previous Grand Staff'
-              : 'Previous Page',
+          : halfPageActive
+              ? 'Previous Half-Page'
+              : inStaveFocus
+                  ? 'Previous Grand Staff'
+                  : 'Previous Page',
+      style: navBtnStyle,
       visualDensity: VisualDensity.compact,
       icon: const Icon(Icons.chevron_left_rounded, color: Colors.white),
       onPressed: inStripMode
           ? (safeStripIdx > 0 ? () => _stepStripSegment(-1) : null)
           : inStaveFocus
-              ? (_currentStaveIndex > 0 ? () => _stepStave(-1) : null)
+              ? (canStepHalfPrev ? () => _stepStave(-1) : null)
               : (_currentPage > 0 ? () => _stepPage(-1) : null),
     );
 
     final nextBtn = IconButton(
       tooltip: inStripMode
           ? 'Next Stave'
-          : inStaveFocus
-              ? 'Next Grand Staff'
-              : 'Next Page',
+          : halfPageActive
+              ? 'Next Half-Page'
+              : inStaveFocus
+                  ? 'Next Grand Staff'
+                  : 'Next Page',
+      style: navBtnStyle,
       visualDensity: VisualDensity.compact,
       icon: const Icon(Icons.chevron_right_rounded, color: Colors.white),
       onPressed: inStripMode
           ? (safeStripIdx < _stripSegments.length - 1 ? () => _stepStripSegment(1) : null)
           : inStaveFocus
-              ? (_currentStaveIndex < _staveAreas.length - 1 ? () => _stepStave(1) : null)
+              ? (canStepHalfNext ? () => _stepStave(1) : null)
               : (_currentPage < total - 1 ? () => _stepPage(1) : null),
     );
 
@@ -2679,25 +3113,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       ),
     );
 
-    final midiCount = _musicFollowService.connectedMidiDevices.length;
-    final midiFollowChip = FilterChip(
-      label: Text(
-        _musicFollowService.isMidiActive && midiCount > 0 ? 'MIDI ($midiCount)' : 'MIDI',
-        style: const TextStyle(fontSize: 11),
-      ),
-      selected: _musicFollowService.isMidiActive,
-      onSelected: (_) => unawaited(_toggleMidiFollow()),
-      visualDensity: VisualDensity.compact,
-      showCheckmark: false,
-      avatar: Icon(
-        Icons.piano_rounded,
-        size: 15,
-        color: _musicFollowService.isMidiActive
-            ? const Color(0xFF00E5FF)
-            : Colors.white60,
-      ),
-    );
-
     final recordChip = FilterChip(
       label: Text(
         _musicFollowService.isRecording ? 'Stop Rec' : 'Record',
@@ -2758,6 +3173,21 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       ),
     );
 
+    final cursorNotesChip = FilterChip(
+      label: const Text('Cursor Notes', style: TextStyle(fontSize: 11)),
+      selected: widget.settings.showCursorDetectedNotes,
+      onSelected: widget.settings.setShowCursorDetectedNotes,
+      visualDensity: VisualDensity.compact,
+      showCheckmark: false,
+      avatar: Icon(
+        Icons.music_note_rounded,
+        size: 15,
+        color: widget.settings.showCursorDetectedNotes
+            ? const Color(0xFF00E5FF)
+            : Colors.white60,
+      ),
+    );
+
     final staveSnapChip = FilterChip(
       label: const Text('Stave-Snap', style: TextStyle(fontSize: 11)),
       selected: widget.settings.staveFocusMode,
@@ -2773,17 +3203,17 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       ),
     );
 
-    final autoFitChip = FilterChip(
-      label: const Text('Auto-Fit', style: TextStyle(fontSize: 11)),
-      selected: widget.settings.autoCenterByBarlines,
-      onSelected: widget.settings.setAutoCenterByBarlines,
+    final halfPageChip = FilterChip(
+      label: const Text('Half-Page', style: TextStyle(fontSize: 11)),
+      selected: widget.settings.halfPageTurn,
+      onSelected: widget.settings.setHalfPageTurn,
       visualDensity: VisualDensity.compact,
       showCheckmark: false,
       avatar: Icon(
-        Icons.center_focus_strong_rounded,
+        Icons.vertical_split_rounded,
         size: 15,
-        color: widget.settings.autoCenterByBarlines
-            ? Theme.of(context).colorScheme.primary
+        color: widget.settings.halfPageTurn
+            ? const Color(0xFF00E5FF)
             : Colors.white60,
       ),
     );
@@ -2807,27 +3237,6 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
       ),
     );
 
-    final audioChip = ActionChip(
-      label: Text(
-        _audioSyncService.hasAudio ? 'Change Audio' : 'Audio',
-        style: const TextStyle(fontSize: 11),
-      ),
-      onPressed: _pickAndLoadAudio,
-      visualDensity: VisualDensity.compact,
-      avatar: Icon(
-        Icons.audiotrack_rounded,
-        size: 15,
-        color: _audioSyncService.hasAudio ? const Color(0xFF00E5FF) : Colors.white70,
-      ),
-    );
-
-    final videoChip = ActionChip(
-      label: const Text('Video', style: TextStyle(fontSize: 11)),
-      onPressed: () => unawaited(_openVideoExportSheet()),
-      visualDensity: VisualDensity.compact,
-      avatar: const Icon(Icons.videocam_outlined, size: 15, color: Colors.white70),
-    );
-
     final allowVerticalLandscapeMicFollow = !inStripMode &&
         widget.settings.continuousScroll &&
         _mode == ReaderMode.view &&
@@ -2838,12 +3247,11 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             stripChip,
             loopChip,
             micFollowChip,
-            midiFollowChip,
-            recordChip,
-            audioChip,
-            videoChip,
-            boxesChip,
-            cursorChip,
+            if (_musicFollowService.isActive) ...[
+              boxesChip,
+              cursorChip,
+              cursorNotesChip,
+            ],
             paddingChip,
           ]
         : <Widget>[
@@ -2853,193 +3261,95 @@ class _CmusicReaderScreenState extends State<CmusicReaderScreen> {
             if (allowVerticalLandscapeMicFollow && _musicFollowService.isActive) ...[
               boxesChip,
               cursorChip,
+              cursorNotesChip,
+              halfPageChip,
             ],
             staveSnapChip,
-            autoFitChip,
           ];
 
-    final hasActiveStripTool = _musicFollowService.isActive ||
-        _audioSyncService.hasAudio ||
-        _activePracticeSection != null;
-
-    final stripToolsToggle = ActionChip(
-      label: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            _stripControlsExpanded ? 'Hide Tools' : 'Tools',
-            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600),
-          ),
-          if (hasActiveStripTool && !_stripControlsExpanded) ...[
-            const SizedBox(width: 5),
-            Container(
-              width: 6,
-              height: 6,
-              decoration: const BoxDecoration(
-                color: Color(0xFF00E5FF),
-                shape: BoxShape.circle,
-              ),
+    Widget barBody = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      child: isCompact
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    prevBtn,
+                    Expanded(child: sliderWidget),
+                    nextBtn,
+                  ],
+                ),
+                SizedBox(
+                  width: double.infinity,
+                  child: Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(left: 8),
+                        child: buildStatusLabel(),
+                      ),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: modeChips,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            )
+          : Row(
+              children: [
+                prevBtn,
+                buildStatusLabel(),
+                Expanded(child: sliderWidget),
+                nextBtn,
+                const SizedBox(width: 4),
+                Flexible(
+                  flex: 0,
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: modeChips,
+                  ),
+                ),
+              ],
             ),
-          ],
-        ],
-      ),
-      avatar: Icon(
-        _stripControlsExpanded
-            ? Icons.keyboard_arrow_down_rounded
-            : Icons.keyboard_arrow_up_rounded,
-        size: 16,
-        color: hasActiveStripTool ? const Color(0xFF00E5FF) : Colors.white70,
-      ),
-      visualDensity: VisualDensity.compact,
-      onPressed: () => setState(() => _stripControlsExpanded = !_stripControlsExpanded),
     );
 
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xE6181B20),
-        border: Border(
-          top: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+    if (transparentOverlay) {
+      barBody = SliderTheme(
+        data: SliderTheme.of(context).copyWith(
+          activeTrackColor: const Color(0xFF00E5FF),
+          inactiveTrackColor: const Color(0x55141A22),
+          thumbColor: const Color(0xFF00E5FF),
         ),
-      ),
+        child: ChipTheme(
+          data: ChipTheme.of(context).copyWith(
+            backgroundColor: const Color(0x80141A22),
+            selectedColor: const Color(0x991C3B47),
+          ),
+          child: barBody,
+        ),
+      );
+    }
+
+    return Container(
+      decoration: transparentOverlay
+          ? const BoxDecoration(color: Colors.transparent)
+          : BoxDecoration(
+              color: const Color(0xE6181B20),
+              border: Border(
+                top: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+              ),
+            ),
       child: SafeArea(
         top: false,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-          child: inStripMode
-              ? Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (isCompact) ...[
-                      Row(
-                        children: [
-                          prevBtn,
-                          Expanded(child: sliderWidget),
-                          nextBtn,
-                        ],
-                      ),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: Padding(
-                              padding: const EdgeInsets.only(left: 8),
-                              child: Text(
-                                statusLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: 12,
-                                ),
-                              ),
-                            ),
-                          ),
-                          stripToolsToggle,
-                        ],
-                      ),
-                    ] else
-                      Row(
-                        children: [
-                          prevBtn,
-                          Text(
-                            statusLabel,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w500,
-                              fontSize: 12,
-                            ),
-                          ),
-                          Expanded(child: sliderWidget),
-                          nextBtn,
-                          const SizedBox(width: 6),
-                          stripToolsToggle,
-                        ],
-                      ),
-                    AnimatedSize(
-                      duration: const Duration(milliseconds: 180),
-                      curve: Curves.easeOut,
-                      alignment: Alignment.topCenter,
-                      child: _stripControlsExpanded
-                          ? Padding(
-                              padding: const EdgeInsets.only(top: 6),
-                              child: SizedBox(
-                                width: double.infinity,
-                                child: Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  children: modeChips,
-                                ),
-                              ),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
-                  ],
-                )
-              : (isCompact
-                  ? Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(
-                          children: [
-                            prevBtn,
-                            Expanded(child: sliderWidget),
-                            nextBtn,
-                          ],
-                        ),
-                        SizedBox(
-                          width: double.infinity,
-                          child: Wrap(
-                            alignment: WrapAlignment.spaceBetween,
-                            crossAxisAlignment: WrapCrossAlignment.center,
-                            spacing: 8,
-                            runSpacing: 4,
-                            children: [
-                              Padding(
-                                padding: const EdgeInsets.only(left: 8),
-                                child: Text(
-                                  statusLabel,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w500,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ),
-                              Wrap(
-                                spacing: 6,
-                                runSpacing: 4,
-                                children: modeChips,
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    )
-                  : Row(
-                      children: [
-                        prevBtn,
-                        Text(
-                          statusLabel,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontWeight: FontWeight.w500,
-                            fontSize: 12,
-                          ),
-                        ),
-                        Expanded(child: sliderWidget),
-                        nextBtn,
-                        const SizedBox(width: 4),
-                        Flexible(
-                          flex: 0,
-                          child: Wrap(
-                            spacing: 6,
-                            runSpacing: 4,
-                            children: modeChips,
-                          ),
-                        ),
-                      ],
-                    )),
-        ),
+        child: barBody,
       ),
     );
   }

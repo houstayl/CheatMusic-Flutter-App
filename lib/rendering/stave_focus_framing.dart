@@ -197,3 +197,155 @@ class StaveFocusFraming {
     return firstOnPage >= 0 ? firstOnPage : areas.length - 1;
   }
 }
+
+/// Deterministic left-half / right-half stave state for landscape Stave-Snap half-page turning.
+///
+/// As the musician plays across stave `S`:
+/// 1. Starts unsplit (`leftStaveIndex == rightStaveIndex == S`).
+/// 2. When the cursor nears the end of stave `S` (`fracX >= nearEndThreshold`, or at the end
+///    of a short stave past `0.55`), turns the **left half** of the page to stave `S + 1`
+///    while keeping the right half on stave `S`.
+/// 3. Once the cursor moves onto stave `S + 1` and approaches the middle
+///    (`fracX >= approachingMiddleThreshold`), turns the **right half** of the page to `S + 1`.
+class HalfPageTurnState {
+  static const double nearEndThreshold = 0.72;
+  static const double approachingMiddleThreshold = 0.36;
+  static const double backtrackResetThreshold = 0.45;
+
+  final int leftStaveIndex;
+  final int rightStaveIndex;
+
+  const HalfPageTurnState({
+    required this.leftStaveIndex,
+    required this.rightStaveIndex,
+  });
+
+  const HalfPageTurnState.single(int staveIndex)
+      : leftStaveIndex = staveIndex,
+        rightStaveIndex = staveIndex;
+
+  bool get isSplit => leftStaveIndex != rightStaveIndex;
+
+  /// Advance the half-page split based on the active Mic Follow event's stave and horizontal
+  /// position [fracX] (`0.0` = left edge, `0.5` = middle, `1.0` = right edge).
+  HalfPageTurnState advance({
+    required int eventStaveIndex,
+    required double fracX,
+    required int totalStaves,
+    int remainingEventsOnStave = 99,
+  }) {
+    if (totalStaves <= 0) return const HalfPageTurnState.single(0);
+    final seg = eventStaveIndex.clamp(0, totalStaves - 1);
+    final f = fracX.clamp(0.0, 1.0);
+    final hasNext = seg + 1 < totalStaves;
+    final nearEnd = hasNext &&
+        (f >= nearEndThreshold || (remainingEventsOnStave <= 1 && f >= 0.55));
+
+    if (!isSplit) {
+      final cur = rightStaveIndex;
+      if (seg == cur) {
+        if (nearEnd) {
+          return HalfPageTurnState(leftStaveIndex: seg + 1, rightStaveIndex: seg);
+        }
+        return HalfPageTurnState.single(seg);
+      }
+      if (seg == cur + 1) {
+        if (f < approachingMiddleThreshold) {
+          return HalfPageTurnState(leftStaveIndex: seg, rightStaveIndex: cur);
+        }
+        if (nearEnd) {
+          return HalfPageTurnState(leftStaveIndex: seg + 1, rightStaveIndex: seg);
+        }
+        return HalfPageTurnState.single(seg);
+      }
+      if (nearEnd) {
+        return HalfPageTurnState(leftStaveIndex: seg + 1, rightStaveIndex: seg);
+      }
+      return HalfPageTurnState.single(seg);
+    }
+
+    // Currently split (typically leftStaveIndex == rightStaveIndex + 1).
+    if (seg == rightStaveIndex) {
+      if (f < backtrackResetThreshold) {
+        return HalfPageTurnState.single(seg);
+      }
+      return this;
+    }
+    if (seg == leftStaveIndex) {
+      if (f < approachingMiddleThreshold) {
+        return this;
+      }
+      // Approaching the middle of the new stave -> turn the right half to match!
+      if (nearEnd) {
+        return HalfPageTurnState(leftStaveIndex: seg + 1, rightStaveIndex: seg);
+      }
+      return HalfPageTurnState.single(seg);
+    }
+    // Jumped to a different stave altogether -> resync cleanly.
+    if (nearEnd) {
+      return HalfPageTurnState(leftStaveIndex: seg + 1, rightStaveIndex: seg);
+    }
+    return HalfPageTurnState.single(seg);
+  }
+
+  /// Step the half-page split manually forward (`delta > 0`) or backward (`delta < 0`).
+  ///
+  /// Forward (`+1`) cycle across staves `0..N-1`:
+  /// `(0, 0) -> (1, 0) -> (1, 1) -> (2, 1) -> (2, 2) -> ... -> (N-1, N-1)`.
+  /// Backward (`-1`) is the exact inverse:
+  /// `(2, 2) -> (2, 1) -> (1, 1) -> (1, 0) -> (0, 0)`.
+  HalfPageTurnState step(int delta, {required int totalStaves}) {
+    if (totalStaves <= 0) return const HalfPageTurnState.single(0);
+    final maxIdx = totalStaves - 1;
+    var cur = HalfPageTurnState(
+      leftStaveIndex: leftStaveIndex.clamp(0, maxIdx),
+      rightStaveIndex: rightStaveIndex.clamp(0, maxIdx),
+    );
+    if (delta == 0 || totalStaves == 1) return cur;
+
+    final steps = delta.abs();
+    final forward = delta > 0;
+    for (var i = 0; i < steps; i++) {
+      if (forward) {
+        if (!cur.isSplit) {
+          if (cur.leftStaveIndex < maxIdx) {
+            cur = HalfPageTurnState(
+              leftStaveIndex: cur.leftStaveIndex + 1,
+              rightStaveIndex: cur.rightStaveIndex,
+            );
+          }
+        } else if (cur.leftStaveIndex > cur.rightStaveIndex) {
+          cur = HalfPageTurnState.single(cur.leftStaveIndex);
+        } else {
+          cur = HalfPageTurnState.single(cur.rightStaveIndex);
+        }
+      } else {
+        if (!cur.isSplit) {
+          if (cur.rightStaveIndex > 0) {
+            cur = HalfPageTurnState(
+              leftStaveIndex: cur.leftStaveIndex,
+              rightStaveIndex: cur.rightStaveIndex - 1,
+            );
+          }
+        } else if (cur.leftStaveIndex > cur.rightStaveIndex) {
+          cur = HalfPageTurnState.single(cur.rightStaveIndex);
+        } else {
+          cur = HalfPageTurnState.single(cur.leftStaveIndex);
+        }
+      }
+    }
+    return cur;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is HalfPageTurnState &&
+      other.leftStaveIndex == leftStaveIndex &&
+      other.rightStaveIndex == rightStaveIndex;
+
+  @override
+  int get hashCode => Object.hash(leftStaveIndex, rightStaveIndex);
+
+  @override
+  String toString() => 'HalfPageTurnState(L=$leftStaveIndex, R=$rightStaveIndex)';
+}

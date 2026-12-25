@@ -28,7 +28,7 @@ class MidiEventAssembler {
   String get activeLabel {
     if (_heldNotes.isEmpty) return '';
     final sorted = _heldNotes.toList()..sort();
-    return sorted.take(3).map(DetectedPlayedEvent.midiToName).join(' ');
+    return sorted.take(4).map(DetectedPlayedEvent.midiToName).join(' ');
   }
 
   void reset() {
@@ -77,18 +77,21 @@ class MidiEventAssembler {
     final held = Set<int>.from(_heldNotes)..addAll(struck);
     final pcs = struck.map((m) => ((m % 12) + 12) % 12).toSet();
     final sorted = struck.toList()..sort();
+    final startedAt = _pendingStart;
     _pendingNewNotes.clear();
     _pendingStart = null;
     return DetectedPlayedEvent(
       midiNotes: held,
       newMidiNotes: struck,
       pitchClasses: pcs,
-      label: sorted.take(3).map(DetectedPlayedEvent.midiToName).join(' '),
+      label: sorted.take(4).map(DetectedPlayedEvent.midiToName).join(' '),
+      timeMs: startedAt?.millisecondsSinceEpoch,
     );
   }
 }
 
-/// One discrete played note or chord detected from live microphone or MIDI input.
+/// One discrete played note or chord detected from live microphone or MIDI input,
+/// recorded with the timestamp when it was played.
 class DetectedPlayedEvent {
   /// Notes that were **newly struck** on this beat (never stale sustained notes from earlier beats!).
   final Set<int> newMidiNotes;
@@ -102,11 +105,15 @@ class DetectedPlayedEvent {
   /// Human-readable label (e.g. `C4` or `C3 E4`).
   final String label;
 
+  /// Optional monotonic timestamp (ms) when this note/chord attack occurred.
+  final int? timeMs;
+
   const DetectedPlayedEvent({
     required this.midiNotes,
     Set<int>? newMidiNotes,
     required this.pitchClasses,
     required this.label,
+    this.timeMs,
   }) : newMidiNotes = newMidiNotes ?? midiNotes;
 
   static const List<String> pitchNames = [
@@ -131,43 +138,64 @@ class DetectedPlayedEvent {
   }
 }
 
-/// Converts raw 22050 Hz PCM audio into discrete exact-MIDI played note/chord events
-/// using iterative harmonic-cancelling pitch detection + two-hand-safe onset/release tracking.
+/// Converts raw 22050 Hz PCM audio into a timestamped stream of discrete exact-MIDI played
+/// note/chord events using sub-bin parabolic spectral peak picking, local spectral contrast,
+/// positive spectral-flux onset detection, and residual harmonic cancellation.
 ///
 /// Key improvements for two-hand piano playing:
-/// - **Separates `newMidiNotes` from held/sustained notes**: a sustained left-hand chord or
-///   pedal ring-out will NOT cause future beats to falsely trigger.
-/// - **Acoustic-beating hysteresis** (~320 ms release + per-note cooldown): prevents sustained
-///   polyphonic notes from flickering off and re-triggering as fake new notes.
-/// - **Strict polyphonic harmonic cancellation**: suppresses `2f..6f` overtones cleanly.
+/// - **Positive spectral-flux onset detection**: newly struck treble melody notes pop cleanly
+///   above loud sustained left-hand bass chords instead of being masked by a global peak cutoff.
+/// - **Parabolic sub-bin peak picking + local prominence**: eliminates adjacent-semitone FFT
+///   main-lobe bleed and rejects broadband hammer/pedal thumps even while other notes ring.
+/// - **Separates `newMidiNotes` from held/sustained notes**: sustained chords and pedal wash
+///   never falsely re-trigger future beats.
 class MidiNoteDetector {
   static const int sampleRate = 22050;
   static const int fftSize = 4096;
-  static const int minMidi = 36; // C2 (65.4 Hz)
-  static const int maxMidi = 96; // C7 (2093 Hz)
+  static const int minMidi = 28; // E1 (41.2 Hz)
+  static const int maxMidi = 98; // D7 (2349 Hz)
+
+  static const List<double> _harmWeights = [1.0, 0.62, 0.36, 0.22, 0.13, 0.08];
+  static const List<double> _harmCap = [1.0, 0.92, 0.62, 0.42, 0.28, 0.20];
 
   final Float64List _ring = Float64List(fftSize);
   int _ringWrite = 0;
   int _samplesBuffered = 0;
+  int _totalSamplesProcessed = 0;
 
   final Float64List _window = Float64List(fftSize);
   final Float64List _real = Float64List(fftSize);
   final Float64List _imag = Float64List(fftSize);
   final Float64List _mag = Float64List(fftSize ~/ 2);
+  final Float64List _prevMag = Float64List(fftSize ~/ 2);
+  final Float64List _posFlux = Float64List(fftSize ~/ 2);
+  final Float64List _csum = Float64List(fftSize ~/ 2 + 1);
   final Int32List _bitRev = Int32List(fftSize);
+  final Float64List _midiHz = Float64List(128);
 
-  // Per-note stability, hold, spectral onset, and release hysteresis tracking.
-  final Map<int, int> _candidateFrames = {};
-  final Set<int> _activeNotes = {};
-  final Map<int, int> _missingFrames = {};
-  final Map<int, int> _lastActivatedFrame = {};
-  final Float64List _prevMidiEnergy = Float64List(128);
+  // Reusable peak buffers (max peaks in half-FFT is strictly < fftSize ~/ 4).
+  final Float64List _peakFreq = Float64List(fftSize ~/ 4);
+  final Float64List _peakMag = Float64List(fftSize ~/ 4);
+  final Float64List _peakFlux = Float64List(fftSize ~/ 4);
+  final Float64List _peakProm = Float64List(fftSize ~/ 4);
+  final Float64List _resFlux = Float64List(fftSize ~/ 4);
+
+  // Per-note onset cooldown, running energy, active hold, and readable cursor display hold.
+  final Float64List _prevNoteEnergy = Float64List(128);
+  final Map<int, int> _lastOnsetFrame = {};
+  final Map<int, int> _activeNotes = {}; // midi -> consecutive missing frames
+  List<int> _displayHoldNotes = const [];
+  int _displayHoldFramesLeft = 0;
   int _frameIndex = 0;
 
-  /// Latest human-readable label of currently heard note(s), e.g. `C4` or `C3 E4`.
+  /// Latest human-readable label of currently heard note(s), e.g. `C4` or `G3 B4 D5`.
   String currentActiveLabel = '';
+  List<int> _currentActiveMidis = const [];
   double lastFrameRms = 0.0;
   double lastFrameMaxMag = 0.0;
+
+  /// Sorted MIDI numbers currently sounding / recently detected for UI display.
+  List<int> get currentActiveMidis => List.unmodifiable(_currentActiveMidis);
 
   MidiNoteDetector() {
     for (var i = 0; i < fftSize; i++) {
@@ -183,32 +211,98 @@ class MidiNoteDetector {
       }
       _bitRev[i] = rev;
     }
+    for (var m = 0; m < 128; m++) {
+      _midiHz[m] = midiToHz(m);
+    }
   }
 
   void reset() {
     _ring.fillRange(0, fftSize, 0.0);
-    _prevMidiEnergy.fillRange(0, _prevMidiEnergy.length, 0.0);
+    _prevMag.fillRange(0, _prevMag.length, 0.0);
+    _prevNoteEnergy.fillRange(0, _prevNoteEnergy.length, 0.0);
     _ringWrite = 0;
     _samplesBuffered = 0;
-    _candidateFrames.clear();
+    _totalSamplesProcessed = 0;
+    _lastOnsetFrame.clear();
     _activeNotes.clear();
-    _missingFrames.clear();
-    _lastActivatedFrame.clear();
+    _displayHoldNotes = const [];
+    _displayHoldFramesLeft = 0;
     _frameIndex = 0;
     currentActiveLabel = '';
+    _currentActiveMidis = const [];
     lastFrameRms = 0.0;
     lastFrameMaxMag = 0.0;
   }
 
   static double midiToHz(int midi) => 440.0 * math.pow(2.0, (midi - 69) / 12.0);
 
+  void _refreshActiveLabel({Set<int>? newlyStruck}) {
+    if (newlyStruck != null && newlyStruck.isNotEmpty) {
+      final sortedNew = newlyStruck.toList()..sort();
+      _displayHoldNotes = sortedNew;
+      _displayHoldFramesLeft = 8; // ~370 ms hold so staccato attacks remain legible on cursor
+    } else if (_displayHoldFramesLeft > 0) {
+      _displayHoldFramesLeft--;
+      if (_displayHoldFramesLeft == 0) {
+        _displayHoldNotes = const [];
+      }
+    }
+
+    if (_activeNotes.isNotEmpty) {
+      final sorted = _activeNotes.keys.toList()..sort();
+      _currentActiveMidis = sorted;
+      currentActiveLabel = sorted.take(4).map(DetectedPlayedEvent.midiToName).join(' ');
+    } else if (_displayHoldNotes.isNotEmpty) {
+      _currentActiveMidis = _displayHoldNotes;
+      currentActiveLabel = _displayHoldNotes.take(4).map(DetectedPlayedEvent.midiToName).join(' ');
+    } else {
+      _currentActiveMidis = const [];
+      currentActiveLabel = '';
+    }
+  }
+
+  /// Binary search sorted peak frequencies `[_peakFreq[0..peakCount-1]]` for the strongest
+  /// peak value in [arr] within `targetHz * (1 ± tolFrac)`.
+  (int index, double value) _matchPeak(
+    Float64List arr,
+    int peakCount,
+    double targetHz,
+    double tolFrac,
+  ) {
+    if (peakCount == 0 || targetHz >= sampleRate * 0.48) return (-1, 0.0);
+    final loF = targetHz * (1.0 - tolFrac);
+    final hiF = targetHz * (1.0 + tolFrac);
+
+    var lo = 0;
+    var hi = peakCount;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (_peakFreq[mid] < loF) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    var bestIdx = -1;
+    var bestVal = 0.0;
+    for (var i = lo; i < peakCount && _peakFreq[i] <= hiF; i++) {
+      final v = arr[i];
+      if (v > bestVal) {
+        bestVal = v;
+        bestIdx = i;
+      }
+    }
+    return (bestIdx, bestVal);
+  }
+
   /// Feed normalized `[-1..1]` samples (typically 1024 samples = ~46 ms hop).
-  /// Returns a new [DetectedPlayedEvent] ONLY when genuinely new note(s) are struck.
+  /// Returns a timestamped [DetectedPlayedEvent] ONLY when genuinely new note(s) are struck.
   DetectedPlayedEvent? pushSamples(List<double> samples) {
     for (var i = 0; i < samples.length; i++) {
       _ring[_ringWrite] = samples[i];
       _ringWrite = (_ringWrite + 1) & (fftSize - 1);
     }
+    _totalSamplesProcessed += samples.length;
     _samplesBuffered = math.min(fftSize, _samplesBuffered + samples.length);
     if (_samplesBuffered < fftSize ~/ 2) return null;
 
@@ -224,144 +318,281 @@ class MidiNoteDetector {
     final rms = math.sqrt(sumSq / fftSize);
     lastFrameRms = rms;
 
+    final half = fftSize ~/ 2;
+
     // Silence gate: release held notes cleanly after quiet frames.
-    if (rms < 0.008) {
+    if (rms < 0.006) {
       lastFrameMaxMag = 0.0;
-      _candidateFrames.clear();
-      for (var m = minMidi; m <= maxMidi; m++) {
-        _prevMidiEnergy[m] *= 0.5;
+      for (var k = 0; k < half; k++) {
+        _prevMag[k] *= 0.55;
       }
-      for (final m in _activeNotes.toList()) {
-        final miss = (_missingFrames[m] ?? 0) + 1;
+      for (var m = minMidi; m <= maxMidi; m++) {
+        _prevNoteEnergy[m] *= 0.55;
+      }
+      for (final m in _activeNotes.keys.toList()) {
+        final miss = (_activeNotes[m] ?? 0) + 1;
         if (miss >= 2) {
           _activeNotes.remove(m);
-          _missingFrames.remove(m);
         } else {
-          _missingFrames[m] = miss;
+          _activeNotes[m] = miss;
         }
       }
-      if (_activeNotes.isEmpty) {
-        currentActiveLabel = '';
-      }
+      _refreshActiveLabel();
       return null;
     }
 
     _fftInPlace(_real, _imag);
 
-    final half = fftSize ~/ 2;
     double maxMag = 0.0;
+    _mag[0] = 0.0;
+    _csum[0] = 0.0;
+    _csum[1] = 0.0;
     for (var k = 1; k < half; k++) {
       final m = math.sqrt(_real[k] * _real[k] + _imag[k] * _imag[k]);
       _mag[k] = m;
       if (m > maxMag) maxMag = m;
+      _csum[k + 1] = _csum[k] + m;
+      final fl = m - _prevMag[k] * 1.12;
+      _posFlux[k] = fl > 0.0 ? fl : 0.0;
     }
     lastFrameMaxMag = maxMag;
 
     if (maxMag < 1e-4) return null;
 
-    // Scale-invariant spectral tonality (crest factor): real piano notes concentrate energy in
-    // harmonic peaks (median maxMag/rms ~830, p1 ~198), whereas hammer thumps, pedal clicks,
-    // speech, and room noise smear energy across all bins (maxMag/rms ~30..170).
+    // Scale-invariant spectral tonality (crest factor): reject pure broadband thumps & room noise.
     final tonality = maxMag / math.max(1e-6, rms);
-    if (tonality < 180.0) {
-      _candidateFrames.clear();
+    if (tonality < 175.0) {
+      for (var k = 1; k < half; k++) {
+        _prevMag[k] = 0.5 * _prevMag[k] + 0.5 * _mag[k];
+      }
+      _refreshActiveLabel();
       return null;
     }
 
+    // Extract true local tonal spectral peaks with sub-bin parabolic frequency interpolation
+    // and frequency-adaptive local prominence (rejects broadband attack thumps even while notes ring!).
     final binHz = sampleRate / fftSize;
-    double rawMidiEnergy(int midi) {
-      final f0 = midiToHz(midi);
-      final c = f0 / binHz;
-      final hs = math.max(1, (c * 0.025).ceil());
-      final lo = (c.round() - hs).clamp(1, half - 1);
-      final hi = (c.round() + hs).clamp(1, half - 1);
-      double best = 0.0;
-      for (var k = lo; k <= hi; k++) {
-        if (_mag[k] > best) best = _mag[k];
+    final minPeakMag = math.max(0.35, maxMag * 0.012);
+    var peakCount = 0;
+    double maxFlux = 0.0;
+
+    for (var k = 4; k < half - 4; k++) {
+      final mk = _mag[k];
+      if (mk < minPeakMag) continue;
+      if (mk > _mag[k - 1] && mk >= _mag[k + 1]) {
+        final outer = k < 46 ? 6 : 10;
+        final l0 = math.max(1, k - outer);
+        final l1 = math.max(1, k - 2);
+        final r0 = math.min(half, k + 3);
+        final r1 = math.min(half, k + outer + 1);
+        final cnt = (l1 - l0) + (r1 - r0);
+        final bg = ((_csum[l1] - _csum[l0]) + (_csum[r1] - _csum[r0])) / math.max(1, cnt);
+        final prom = mk / math.max(1e-6, bg);
+        final minProm = k < 46 ? 1.75 : 2.25;
+        if (prom < minProm) continue;
+
+        final a = math.log(_mag[k - 1] + 1e-9);
+        final b = math.log(mk + 1e-9);
+        final c = math.log(_mag[k + 1] + 1e-9);
+        final denom = a - 2.0 * b + c;
+        final delta = denom.abs() > 1e-9 ? (0.5 * (a - c) / denom).clamp(-0.5, 0.5) : 0.0;
+        final freq = (k + delta) * binHz;
+        final fl = math.max(_posFlux[k - 1], math.max(_posFlux[k], _posFlux[k + 1]));
+
+        _peakFreq[peakCount] = freq;
+        _peakMag[peakCount] = mk;
+        _peakFlux[peakCount] = fl;
+        _peakProm[peakCount] = prom;
+        _resFlux[peakCount] = fl;
+        if (fl > maxFlux) maxFlux = fl;
+        peakCount++;
+        if (peakCount >= _peakFreq.length) break;
       }
-      return best;
     }
 
-    // Extract up to 4 fundamental MIDI pitches via iterative harmonic cancellation.
-    final frameDetected = _extractFundamentalMidis(_mag, maxMag);
+    if (peakCount == 0) {
+      for (var k = 1; k < half; k++) {
+        _prevMag[k] = 0.55 * _prevMag[k] + 0.45 * _mag[k];
+      }
+      _refreshActiveLabel();
+      return null;
+    }
 
-    // Per-note onset and re-attack tracking:
-    // - Confirm new notes in 1 frame on a clean tonal sharp attack (catches fast 16th notes),
-    //   or 2 consecutive frames on a gentler onset to reject hammer-strike transients.
-    // - Detect repeated strikes on an already-active note strictly via its own spectral surge,
-    //   never dumping unrelated decaying notes from _activeNotes.
-    final newlyActivated = <int>{};
-    for (final m in frameDetected) {
-      _missingFrames.remove(m);
-      final eNow = rawMidiEnergy(m);
-      final ePrev = _prevMidiEnergy[m];
-      final isSharpNoteAttack =
-          tonality >= 360.0 && eNow > ePrev * 1.9 && eNow > maxMag * 0.22;
+    // 1. Detect NEW ONSETS via iterative harmonic-cancelling on residual positive spectral flux.
+    final newlyStruck = <int>{};
+    final hIdxs = Int32List(6);
+    final hAmps = Float64List(6);
+    final bestHIdxs = Int32List(6);
+    final bestHAmps = Float64List(6);
 
-      if (!_activeNotes.contains(m)) {
-        final streak = (_candidateFrames[m] ?? 0) + 1;
-        _candidateFrames[m] = streak;
-        if (streak >= 2 || isSharpNoteAttack) {
-          _activeNotes.add(m);
-          final lastAct = _lastActivatedFrame[m];
-          if (lastAct == null || (_frameIndex - lastAct) >= 4 || isSharpNoteAttack) {
-            newlyActivated.add(m);
-            _lastActivatedFrame[m] = _frameIndex;
+    if (maxFlux > math.max(1.8, maxMag * 0.055)) {
+      for (var poly = 0; poly < 4; poly++) {
+        int bestMidi = -1;
+        double bestScore = 0.0;
+
+        for (var m = minMidi; m <= maxMidi; m++) {
+          if (newlyStruck.contains(m)) continue;
+          final f0 = _midiHz[m];
+          for (var h = 0; h < 6; h++) {
+            final tol = h < 2 ? 0.025 : 0.029;
+            final match = _matchPeak(_resFlux, peakCount, f0 * (h + 1), tol);
+            hIdxs[h] = match.$1;
+            hAmps[h] = match.$2;
+          }
+
+          final p1 = hAmps[0];
+          final p2 = hAmps[1];
+          final p3 = hAmps[2];
+
+          if (m < 45) {
+            // Deep bass (< A2): phone mic attenuates fundamental; accept f0 or strong h2+h3.
+            if (p1 < maxFlux * 0.06 && (p2 < maxFlux * 0.18 || p3 < maxFlux * 0.12)) {
+              continue;
+            }
+          } else if (m < 72) {
+            // Mid register (A2..B4): require clear fundamental flux + harmonic or strong prominence.
+            if (p1 <= 0.0) continue;
+            if (p1 < math.max(1.4, maxFlux * 0.16) &&
+                (p1 + 0.6 * p2) < math.max(2.8, maxFlux * 0.28)) {
+              continue;
+            }
+            if (p2 <= 0.0 && p3 <= 0.0 && p1 < math.max(3.5, maxFlux * 0.30)) continue;
+            if (hIdxs[0] >= 0 && p2 <= 0.0 && _peakProm[hIdxs[0]] < 3.5) continue;
+          } else {
+            // High treble (C5..D7): naturally lower bin amplitude; allow strong h1 or h1+h2.
+            if (p1 <= 0.0) continue;
+            if (p1 < math.max(1.0, maxFlux * 0.08) &&
+                (p1 + 0.7 * p2) < math.max(2.2, maxFlux * 0.18)) {
+              continue;
+            }
+            if (hIdxs[0] >= 0 && p2 <= 0.0 && _peakProm[hIdxs[0]] < 3.2) continue;
+          }
+
+          // Guard against sub-harmonic octave-below hallucination (tiny f0 + missing odd harmonics).
+          if (m + 12 <= maxMidi && p1 < p2 * 0.20 && p3 < p2 * 0.18) continue;
+
+          double rawScore = 0.0;
+          for (var h = 0; h < 6; h++) {
+            rawScore += _harmWeights[h] * hAmps[h];
+          }
+          final prevE = _prevNoteEnergy[m];
+          if (prevE > 1.5 && rawScore < prevE * 0.40) continue;
+
+          final regBoost = m >= 72 ? 1.25 : 1.0;
+          final score = regBoost * rawScore;
+          if (score > bestScore) {
+            bestScore = score;
+            bestMidi = m;
+            for (var h = 0; h < 6; h++) {
+              bestHIdxs[h] = hIdxs[h];
+              bestHAmps[h] = hAmps[h];
+            }
           }
         }
-      } else {
-        final lastAct = _lastActivatedFrame[m] ?? -100;
-        if (isSharpNoteAttack && (_frameIndex - lastAct) >= 4) {
-          newlyActivated.add(m);
-          _lastActivatedFrame[m] = _frameIndex;
+
+        final minAccept = math.max(
+          2.6,
+          math.max(maxFlux * (poly == 0 ? 0.24 : 0.26), maxMag * 0.065),
+        );
+        if (bestMidi < 0 || bestScore < minAccept) break;
+
+        // Guard against firing on the 2nd harmonic 1 frame before a newly attacking bass note's
+        // fundamental finishes rising into the Hann window.
+        if (bestMidi >= 40) {
+          final lowMidi = bestMidi - 12;
+          if (lowMidi >= minMidi && !newlyStruck.contains(lowMidi)) {
+            final fLow = _midiHz[lowMidi];
+            final kLow = (fLow / binHz).round();
+            if (kLow >= 2 && kLow < half - 2) {
+              final lowFl = math.max(
+                _posFlux[kLow - 1],
+                math.max(_posFlux[kLow], _posFlux[kLow + 1]),
+              );
+              final low3 = _matchPeak(_resFlux, peakCount, fLow * 3.0, 0.028).$2;
+              if (lowFl > bestHAmps[0] * 0.55 &&
+                  (lowFl > maxFlux * 0.25 || low3 > bestHAmps[0] * 0.15)) {
+                bestMidi = lowMidi;
+                for (var h = 0; h < 6; h++) {
+                  final match = _matchPeak(_resFlux, peakCount, fLow * (h + 1), 0.028);
+                  bestHIdxs[h] = match.$1;
+                  bestHAmps[h] = match.$2;
+                }
+              }
+            }
+          }
+        }
+
+        final lastF = _lastOnsetFrame[bestMidi] ?? -100;
+        if (_frameIndex - lastF >= 3) {
+          newlyStruck.add(bestMidi);
+          _lastOnsetFrame[bestMidi] = _frameIndex;
+        }
+
+        // Subtract only the harmonic envelope explained by bestMidi so simultaneous independent
+        // treble notes sitting near an upper harmonic are never erased.
+        final refAmp = math.max(bestHAmps[0], bestHAmps[1] * 0.85);
+        for (var h = 0; h < 6; h++) {
+          final pi = bestHIdxs[h];
+          if (pi < 0) continue;
+          if (h == 0) {
+            _resFlux[pi] = 0.0;
+          } else {
+            final sub = math.min(_resFlux[pi], refAmp * _harmCap[h]);
+            _resFlux[pi] = math.max(0.0, _resFlux[pi] - sub);
+          }
         }
       }
     }
 
+    // 2. Update envelope-following background magnitude & per-note energy.
+    for (var k = 1; k < half; k++) {
+      final decayed = _prevMag[k] * 0.75;
+      _prevMag[k] = _mag[k] > decayed ? _mag[k] : decayed;
+    }
     for (var m = minMidi; m <= maxMidi; m++) {
-      final eNow = rawMidiEnergy(m);
-      _prevMidiEnergy[m] = _prevMidiEnergy[m] * 0.55 + eNow * 0.45;
+      final f0 = _midiHz[m];
+      final a1 = _matchPeak(_peakMag, peakCount, f0, 0.025).$2;
+      final a2 = _matchPeak(_peakMag, peakCount, f0 * 2.0, 0.025).$2;
+      final eNow = a1 + 0.55 * a2;
+      _prevNoteEnergy[m] = _prevNoteEnergy[m] * 0.55 + eNow * 0.45;
     }
 
-    // Decay candidates not seen in this frame.
-    for (final m in _candidateFrames.keys.toList()) {
-      if (!frameDetected.contains(m)) {
-        _candidateFrames.remove(m);
-      }
+    // 3. Update active sounding notes with gentle release hysteresis (~140 ms).
+    for (final m in newlyStruck) {
+      _activeNotes[m] = 0;
     }
-
-    // Release active notes after 4 consecutive missing frames (~185 ms) so fast
-    // polyphonic runs clear promptly without acoustic-beating re-triggers.
-    for (final m in _activeNotes.toList()) {
-      if (!frameDetected.contains(m)) {
-        final miss = (_missingFrames[m] ?? 0) + 1;
-        if (miss >= 4) {
+    final activeReleaseFloor = math.max(1.0, maxMag * 0.045);
+    for (final m in _activeNotes.keys.toList()) {
+      if (newlyStruck.contains(m)) continue;
+      final f0 = _midiHz[m];
+      final a1 = _matchPeak(_peakMag, peakCount, f0, 0.025).$2;
+      final a2 = _matchPeak(_peakMag, peakCount, f0 * 2.0, 0.025).$2;
+      if (a1 + 0.5 * a2 < activeReleaseFloor) {
+        final miss = (_activeNotes[m] ?? 0) + 1;
+        if (miss >= 3) {
           _activeNotes.remove(m);
-          _missingFrames.remove(m);
         } else {
-          _missingFrames[m] = miss;
+          _activeNotes[m] = miss;
         }
+      } else {
+        _activeNotes[m] = 0;
       }
     }
 
-    if (_activeNotes.isEmpty) {
-      currentActiveLabel = '';
-      return null;
-    }
+    _refreshActiveLabel(newlyStruck: newlyStruck);
 
-    final sortedActive = _activeNotes.toList()..sort();
-    currentActiveLabel = sortedActive.take(3).map(DetectedPlayedEvent.midiToName).join(' ');
+    if (newlyStruck.isEmpty) return null;
 
-    if (newlyActivated.isEmpty) return null;
-
-    final allMidis = Set<int>.from(_activeNotes);
-    final pcs = newlyActivated.map((m) => ((m % 12) + 12) % 12).toSet();
-    final sortedLabel = newlyActivated.toList()..sort();
+    final allMidis = Set<int>.from(_activeNotes.keys)..addAll(newlyStruck);
+    final pcs = newlyStruck.map((m) => ((m % 12) + 12) % 12).toSet();
+    final sortedLabel = newlyStruck.toList()..sort();
+    final timeMs = (_totalSamplesProcessed * 1000) ~/ sampleRate;
     return DetectedPlayedEvent(
       midiNotes: allMidis,
-      newMidiNotes: newlyActivated,
+      newMidiNotes: newlyStruck,
       pitchClasses: pcs,
-      label: sortedLabel.take(3).map(DetectedPlayedEvent.midiToName).join(' '),
+      label: sortedLabel.take(4).map(DetectedPlayedEvent.midiToName).join(' '),
+      timeMs: timeMs,
     );
   }
 
@@ -375,92 +606,6 @@ class MidiNoteDetector {
       samples[i] = bd.getInt16(i * 2, Endian.little) / 32768.0;
     }
     return pushSamples(samples);
-  }
-
-  /// Iterative harmonic-cancellation multi-pitch estimator (`C2..C7`).
-  Set<int> _extractFundamentalMidis(Float64List fullMag, double globalMaxMag) {
-    final residual = Float64List.fromList(fullMag);
-    final half = residual.length;
-    final binHz = sampleRate / fftSize;
-    final found = <int>{};
-
-    double peakNearFreq(double freqHz) {
-      final centerBin = freqHz / binHz;
-      final halfSpan = math.max(1, (centerBin * 0.025).ceil());
-      final lo = (centerBin.round() - halfSpan).clamp(1, half - 1);
-      final hi = (centerBin.round() + halfSpan).clamp(1, half - 1);
-      double best = 0.0;
-      for (var k = lo; k <= hi; k++) {
-        if (residual[k] > best) best = residual[k];
-      }
-      return best;
-    }
-
-    void subtractHarmonics(double f0) {
-      for (var h = 1; h <= 6; h++) {
-        final fh = f0 * h;
-        if (fh >= sampleRate / 2.0) break;
-        final centerBin = fh / binHz;
-        final baseSpan = (h == 1 && centerBin < 35.0) ? 3 : 2;
-        final halfSpan = math.max(baseSpan, (centerBin * 0.034).ceil());
-        final lo = (centerBin.round() - halfSpan).clamp(1, half - 1);
-        final hi = (centerBin.round() + halfSpan).clamp(1, half - 1);
-        final attenuation = h == 1 ? 0.0 : 0.10;
-        for (var k = lo; k <= hi; k++) {
-          residual[k] *= attenuation;
-        }
-      }
-    }
-
-    final minPrimaryScore = globalMaxMag * 0.36;
-
-    for (var poly = 0; poly < 4; poly++) {
-      int bestMidi = -1;
-      double bestScore = 0.0;
-
-      for (var midi = minMidi; midi <= maxMidi; midi++) {
-        if (found.contains(midi)) continue;
-        final f0 = midiToHz(midi);
-        final p1 = peakNearFreq(f0);
-
-        final adjacentToFound = found.any((f) => (f - midi).abs() <= 1);
-        final minF0 = adjacentToFound
-            ? globalMaxMag * 0.38
-            : (poly == 0
-                ? (midi < 48 ? globalMaxMag * 0.14 : globalMaxMag * 0.22)
-                : (midi < 48 ? globalMaxMag * 0.20 : globalMaxMag * 0.26));
-        if (p1 < minF0) continue;
-
-        final p2 = f0 * 2 < sampleRate / 2 ? peakNearFreq(f0 * 2) : 0.0;
-        final p3 = f0 * 3 < sampleRate / 2 ? peakNearFreq(f0 * 3) : 0.0;
-        final p4 = f0 * 4 < sampleRate / 2 ? peakNearFreq(f0 * 4) : 0.0;
-
-        final score = p1 + 0.55 * p2 + 0.32 * p3 + 0.18 * p4;
-        if (score > bestScore) {
-          bestScore = score;
-          bestMidi = midi;
-        }
-      }
-
-      if (bestMidi < 0 ||
-          bestScore < (poly == 0 ? minPrimaryScore : globalMaxMag * 0.46)) {
-        break;
-      }
-
-      // Guard against sub-harmonic octave-below hallucination.
-      final f0 = midiToHz(bestMidi);
-      final p1 = peakNearFreq(f0);
-      final p2 = f0 * 2 < sampleRate / 2 ? peakNearFreq(f0 * 2) : 0.0;
-      final p3 = f0 * 3 < sampleRate / 2 ? peakNearFreq(f0 * 3) : 0.0;
-      if (bestMidi + 12 <= maxMidi && p2 > p1 * 2.5 && p3 < p2 * 0.25) {
-        bestMidi += 12;
-      }
-
-      found.add(bestMidi);
-      subtractHarmonics(midiToHz(bestMidi));
-    }
-
-    return found;
   }
 
   void _fftInPlace(Float64List re, Float64List im) {
@@ -503,23 +648,34 @@ class MidiNoteDetector {
   }
 }
 
-/// Causal rhythm-free Online Forward-Viterbi score follower designed for both live
-/// microphone listening and uploaded-audio syncing across single-hand & two-hand piano.
+/// One timestamped played-MIDI entry recorded in [SequenceScoreFollower]'s rolling history.
+class _TimestampedPlayedEntry {
+  final int timeMs;
+  final DetectedPlayedEvent event;
+
+  const _TimestampedPlayedEntry({required this.timeMs, required this.event});
+}
+
+/// Barline-free causal score follower that maintains a timestamped log of played MIDI notes
+/// (what was played and when) and aligns it against the score window the musician is looking at.
 ///
-/// Key improvements:
-/// 1. Maintains a causal Forward-Viterbi belief distribution across the score (zero future
-///    lookahead) so masked 16th notes, ornaments, trills, or asynchronous two-hand voices
-///    never derail tracking or cause false teleports to repeated motifs.
-/// 2. Smart rolled-chord merge only merges `< 120 ms` notes that genuinely belong to the
-///    current multi-note chord (never swallowing consecutive fast melody notes).
-/// 3. Smoothly recovers when a musician intentionally jumps ahead or back (respecting
-///    `limitRecoveryToVisible` / `visibleBounds` and active `PracticeSection` loop bounds).
+/// Key design principles:
+/// 1. **Zero reliance on barlines**: aligns played MIDI note/chord sequences directly against
+///    the score's chronological [ScoreBeatEvent] sequence.
+/// 2. **Timestamped played-MIDI history alignment**: tracks exact inter-onset timing to merge
+///    rolled two-hand chords cleanly, adapt to slow/fast playing pace, and verify any jump
+///    against multi-note sequential agreement on the visible score.
+/// 3. **Smooth, anti-jump cursor motion**: favors natural `0 / +1 / +2` progression, prevents
+///    decoupled shadow belief paths from yanking the cursor backward, and resists teleporting
+///    across identical repeated bars or during sight-reading fumbles.
 class SequenceScoreFollower {
-  static const int maxHistory = 10;
+  static const int maxHistory = 20;
   static const double _negInf = -1e9;
+  static const int _subC2MidiThreshold = 36; // C2 (65.4 Hz)
 
   final List<ScoreBeatEvent> timeline;
-  final List<DetectedPlayedEvent> _playedHistory = [];
+  final List<_TimestampedPlayedEntry> _playedLog = [];
+  final List<int> _recentIoisMs = [];
   final Set<int> _matchedEventIndices = {};
   final Set<int> _skippedEventIndices = {};
   late Float64List _belief;
@@ -536,7 +692,7 @@ class SequenceScoreFollower {
   double _lastBestCandidateSim = 0.0;
   double _lastCurrentIndexSim = 0.0;
   double _lastNextIndexSim = 0.0;
-  DateTime? _lastEmitTime;
+  int? _lastTimeMs;
 
   SequenceScoreFollower(
     this.timeline, {
@@ -580,7 +736,8 @@ class SequenceScoreFollower {
       _matchedEventIndices.contains(_loopEndIndex!);
   ScoreBeatEvent? get currentEvent =>
       timeline.isNotEmpty ? timeline[_currentIndex] : null;
-  List<DetectedPlayedEvent> get playedHistory => List.unmodifiable(_playedHistory);
+  List<DetectedPlayedEvent> get playedHistory =>
+      List.unmodifiable(_playedLog.map((e) => e.event));
   Set<int> get matchedEventIndices => Set.unmodifiable(_matchedEventIndices);
   Set<int> get skippedEventIndices => Set.unmodifiable(_skippedEventIndices);
 
@@ -594,9 +751,15 @@ class SequenceScoreFollower {
       if (j < boundMin || j > boundMax) {
         _belief[j] = _negInf;
       } else {
-        _belief[j] = -2.5 * (j - anchor).abs();
+        _belief[j] = -2.4 * (j - anchor).abs();
       }
     }
+  }
+
+  double _medianIoiMs() {
+    if (_recentIoisMs.isEmpty) return 400.0;
+    final sorted = List<int>.from(_recentIoisMs)..sort();
+    return sorted[sorted.length ~/ 2].toDouble();
   }
 
   void setLoopBounds(int? startIndex, int? endIndex) {
@@ -627,10 +790,11 @@ class SequenceScoreFollower {
     if (incrementLoop) _loopCount++;
     _currentIndex = _loopStartIndex!;
     _sessionStartIndex = _currentIndex;
-    _playedHistory.clear();
+    _playedLog.clear();
+    _recentIoisMs.clear();
     _matchedEventIndices.clear();
     _skippedEventIndices.clear();
-    _lastEmitTime = null;
+    _lastTimeMs = null;
     _stalledEventCount = 0;
     _didWrapOnLastStep = true;
     _didRelocalizeOnLastStep = false;
@@ -644,19 +808,20 @@ class SequenceScoreFollower {
     final maxBound = _loopEndIndex ?? (timeline.length - 1);
     _currentIndex = index.clamp(minBound, maxBound);
     _sessionStartIndex = _currentIndex;
-    _playedHistory.clear();
+    _playedLog.clear();
+    _recentIoisMs.clear();
     _matchedEventIndices.clear();
     _skippedEventIndices.clear();
-    _lastEmitTime = null;
+    _lastTimeMs = null;
     _stalledEventCount = 0;
     _didWrapOnLastStep = false;
     _didRelocalizeOnLastStep = false;
     _resetBeliefAround(_currentIndex);
   }
 
-  /// Balanced rhythm-free similarity between newly struck note(s) in [played] and [score]
-  /// in `[-1.1 .. +2.2]`, prioritizing exact MIDI pitch while tolerating partial two-hand
-  /// chords and ±1 octave harmonic confusion on real instruments.
+  /// Balanced similarity between newly struck MIDI note(s) in [played] and [score]
+  /// in `[-1.15 .. +2.20]`, prioritizing exact MIDI pitch while tolerating partial
+  /// two-hand chords, occasional simultaneous noise peaks, and ±1 octave harmonics.
   static double eventSimilarity(DetectedPlayedEvent played, ScoreBeatEvent score) {
     final playedNew = played.newMidiNotes.isNotEmpty ? played.newMidiNotes : played.midiNotes;
 
@@ -666,10 +831,10 @@ class SequenceScoreFollower {
       for (final pMidi in playedNew) {
         if (score.midiNotes.contains(pMidi)) {
           newExactEquiv += 1.0;
-        } else if (pMidi - 12 < MidiNoteDetector.minMidi &&
+        } else if (pMidi - 12 < _subC2MidiThreshold &&
             score.midiNotes.contains(pMidi - 12)) {
-          // Deep bass notes below C2 (minMidi = 36) radiate primarily at their 2nd harmonic
-          // on acoustic pianos and phone microphones; treat +12 as a primary bass match.
+          // Deep bass notes below C2 radiate strongly at their 2nd harmonic on acoustic
+          // pianos and phone microphones; treat +12 as a primary bass match.
           newExactEquiv += 0.85;
         } else if (pMidi - 24 < 28 && score.midiNotes.contains(pMidi - 24)) {
           // Sub-40 Hz contra-octave bass (A0..D#1): 4th harmonic (+24) fallback.
@@ -690,14 +855,14 @@ class SequenceScoreFollower {
         }
         final recall = ((newExactEquiv + heldMatches) / score.midiNotes.length).clamp(0.0, 1.0);
         final precision = (newExactEquiv / playedNew.length).clamp(0.0, 1.0);
-        return 1.2 * precision + 1.0 * recall;
+        return 0.65 + 0.75 * precision + 0.80 * recall;
       }
 
       if (newOctaveOffMatches > 0) {
         final precision = (newOctaveOffMatches / playedNew.length).clamp(0.0, 1.0);
         return 0.55 * precision;
       }
-      return -1.1;
+      return -1.15;
     }
 
     // Fallback: pitch-class overlap if score page had no stafflines for octave derivation.
@@ -709,12 +874,155 @@ class SequenceScoreFollower {
       if (matches > 0) {
         final recall = (matches / score.pitchClasses.length).clamp(0.0, 1.0);
         final precision = (matches / played.pitchClasses.length).clamp(0.0, 1.0);
-        return 1.0 * precision + 0.8 * recall;
+        return 0.50 + 0.70 * precision + 0.60 * recall;
       }
-      return -1.1;
+      return -1.15;
     }
 
     return -1.0;
+  }
+
+  /// Semi-global sequence alignment of the recent timestamped played-MIDI log against
+  /// candidate ending score positions in `[visMin .. visMax]` (the score the user is looking at).
+  ///
+  /// Returns `(bestEndIndex, bestRawScore, distinctMatchedBeats, bestLocalScore)`.
+  (int bestEnd, double bestRaw, int distinctMatches, double localBest) _alignRecentWindow({
+    required int visMin,
+    required int visMax,
+    required int boundMin,
+    int maxEvents = 7,
+  }) {
+    if (_playedLog.isEmpty) {
+      return (_currentIndex, _negInf, 0, _negInf);
+    }
+
+    final nowMs = _playedLog.last.timeMs;
+    final rev = <_TimestampedPlayedEntry>[];
+    for (var i = _playedLog.length - 1; i >= 0; i--) {
+      final entry = _playedLog[i];
+      if (rev.isNotEmpty && (rev.last.timeMs - entry.timeMs) > 3500 && rev.length >= 4) {
+        break;
+      }
+      if ((nowMs - entry.timeMs) > 8000 && rev.length >= 4) {
+        break;
+      }
+      rev.add(entry);
+      if (rev.length >= maxEvents) break;
+    }
+    final seqLen = rev.length;
+    if (seqLen < 3) {
+      return (_currentIndex, _negInf, 0, _negInf);
+    }
+    final seq = rev.reversed.toList(growable: false);
+
+    final bandLo = math.max(boundMin, visMin - seqLen);
+    final bandHi = visMax;
+    final width = bandHi - bandLo + 1;
+    if (width <= 0) {
+      return (_currentIndex, _negInf, 0, _negInf);
+    }
+
+    var prevDp = Float64List(width)..fillRange(0, width, _negInf);
+    var prevMc = Int32List(width);
+
+    final firstEv = seq[0].event;
+    for (var idx = 0; idx < width; idx++) {
+      final em = eventSimilarity(firstEv, timeline[bandLo + idx]);
+      prevDp[idx] = em;
+      prevMc[idx] = em >= 0.90 ? 1 : 0;
+    }
+
+    for (var t = 1; t < seqLen; t++) {
+      final curDp = Float64List(width)..fillRange(0, width, _negInf);
+      final curMc = Int32List(width);
+      final ev = seq[t].event;
+      final dt = seq[t].timeMs - seq[t - 1].timeMs;
+
+      for (var idx = 0; idx < width; idx++) {
+        final em = eventSimilarity(ev, timeline[bandLo + idx]);
+        final isClean = em >= 0.90 ? 1 : 0;
+        double bestPrev = _negInf;
+        int bestMc = 0;
+
+        // Stay (delta = 0): cheap for rolled chords (< 160 ms) or an extra/stray played note.
+        final stayPen = dt < 160 ? 0.05 : (em <= 0.0 ? 0.20 : 0.55);
+        final stayCand = prevDp[idx] - stayPen + (em > 0.0 ? em : -0.45);
+        if (stayCand > bestPrev) {
+          bestPrev = stayCand;
+          bestMc = prevMc[idx];
+        }
+
+        // Step +1 (normal beat-by-beat progression).
+        if (idx >= 1) {
+          final pen1 = em > 0.0 ? 0.0 : 1.80;
+          final c1 = prevDp[idx - 1] - pen1 + em;
+          if (c1 > bestPrev) {
+            bestPrev = c1;
+            bestMc = prevMc[idx - 1] + isClean;
+          }
+        }
+
+        // Step +2 (1 skipped/masked score beat).
+        if (idx >= 2) {
+          final pen2 = em > 0.0 ? 1.15 : 3.20;
+          final c2 = prevDp[idx - 2] - pen2 + em;
+          if (c2 > bestPrev) {
+            bestPrev = c2;
+            bestMc = prevMc[idx - 2] + isClean;
+          }
+        }
+
+        // Step +3 (2 skipped fast score beats).
+        if (idx >= 3 && em > 0.70) {
+          final c3 = prevDp[idx - 3] - 2.40 + em;
+          if (c3 > bestPrev) {
+            bestPrev = c3;
+            bestMc = prevMc[idx - 3] + isClean;
+          }
+        }
+
+        curDp[idx] = bestPrev;
+        curMc[idx] = bestMc;
+      }
+
+      prevDp = curDp;
+      prevMc = curMc;
+    }
+
+    int bestEnd = _currentIndex;
+    double bestAdj = _negInf;
+    double bestRaw = _negInf;
+    int bestMc = 0;
+    double localBest = _negInf;
+
+    for (var j = visMin; j <= visMax; j++) {
+      final idx = j - bandLo;
+      final raw = prevDp[idx];
+      final mc = prevMc[idx];
+      if ((j - _currentIndex).abs() <= 2 && raw > localBest) {
+        localBest = raw;
+      }
+      final d = j - _currentIndex;
+      // Smooth locality prior: strongly prefers near positions so identical repeated bars
+      // never steal the cursor, while capping far distance so genuine jumps still lock on.
+      final double distPen;
+      if (d == 0) {
+        distPen = 0.0;
+      } else if (d > 0) {
+        distPen = math.min(3.2, 0.25 * d) + (d >= 4 ? 1.2 : 0.0) + (d >= 8 ? 0.8 : 0.0);
+      } else {
+        distPen = 2.0 + math.min(3.6, 0.35 * d.abs());
+      }
+      final adj = raw - distPen;
+      if (adj > bestAdj) {
+        bestAdj = adj;
+        bestRaw = raw;
+        bestEnd = j;
+        bestMc = mc;
+      }
+    }
+
+    return (bestEnd, bestRaw, bestMc, localBest);
   }
 
   /// Process one newly detected discrete [DetectedPlayedEvent] causally and return the
@@ -733,43 +1041,54 @@ class SequenceScoreFollower {
     _didWrapOnLastStep = false;
     _didRelocalizeOnLastStep = false;
 
-    final now = nowOverride ?? DateTime.now();
-    final dtMs = _lastEmitTime == null ? 1000 : now.difference(_lastEmitTime!).inMilliseconds;
+    final nowMs = (nowOverride ?? DateTime.now()).millisecondsSinceEpoch;
+    final dtMs = _lastTimeMs == null ? 1000 : math.max(0, nowMs - _lastTimeMs!);
     final boundMin = _loopStartIndex ?? 0;
     final boundMax = _loopEndIndex ?? (n - 1);
 
-    // Smart rolled-chord merge: ONLY merge a fast consecutive note (< 120 ms) into the
-    // previous chord when the current score beat is a multi-note chord that explains it
-    // AND the next beat does not cleanly match it (so fast 16th-note runs are never swallowed!).
+    // Smart rolled-chord merge: merge fast complementary attacks (< 130 ms) into the latest
+    // played-MIDI log entry when the current multi-note chord explains them and cur+1 does not.
     final nextIdx = math.min(boundMax, _currentIndex + 1);
-    final explainsCur = eventSimilarity(played, timeline[_currentIndex]) >= 1.1;
-    final explainsNext =
-        nextIdx != _currentIndex && eventSimilarity(played, timeline[nextIdx]) >= 1.1;
-    if (_playedHistory.isNotEmpty &&
-        dtMs < 120 &&
+    final curEmPre = eventSimilarity(played, timeline[_currentIndex]);
+    final next1EmPre =
+        nextIdx != _currentIndex ? eventSimilarity(played, timeline[nextIdx]) : -1.15;
+    if (_playedLog.isNotEmpty &&
+        dtMs < 130 &&
         timeline[_currentIndex].midiNotes.length > 1 &&
-        explainsCur &&
-        !explainsNext) {
-      final prev = _playedHistory.last;
+        curEmPre >= 0.90 &&
+        next1EmPre < 0.90) {
+      final prev = _playedLog.last.event;
       final mergedNew = {...prev.newMidiNotes, ...played.newMidiNotes};
       final mergedAll = {...prev.midiNotes, ...played.midiNotes};
       final mergedPcs = mergedNew.map((m) => ((m % 12) + 12) % 12).toSet();
       final sorted = mergedNew.toList()..sort();
-      _playedHistory[_playedHistory.length - 1] = DetectedPlayedEvent(
-        midiNotes: mergedAll,
-        newMidiNotes: mergedNew,
-        pitchClasses: mergedPcs,
-        label: sorted.take(3).map(DetectedPlayedEvent.midiToName).join(' '),
+      _playedLog[_playedLog.length - 1] = _TimestampedPlayedEntry(
+        timeMs: nowMs,
+        event: DetectedPlayedEvent(
+          midiNotes: mergedAll,
+          newMidiNotes: mergedNew,
+          pitchClasses: mergedPcs,
+          label: sorted.take(4).map(DetectedPlayedEvent.midiToName).join(' '),
+          timeMs: nowMs,
+        ),
       );
-      _lastEmitTime = now;
+      _lastTimeMs = nowMs;
       return null;
     }
 
-    _playedHistory.add(played);
-    if (_playedHistory.length > maxHistory) {
-      _playedHistory.removeAt(0);
+    if (dtMs >= 80 && dtMs <= 2500) {
+      _recentIoisMs.add(dtMs);
+      if (_recentIoisMs.length > 12) {
+        _recentIoisMs.removeAt(0);
+      }
     }
-    _lastEmitTime = now;
+    final medIoiMs = _medianIoiMs();
+
+    _playedLog.add(_TimestampedPlayedEntry(timeMs: nowMs, event: played));
+    if (_playedLog.length > maxHistory) {
+      _playedLog.removeAt(0);
+    }
+    _lastTimeMs = nowMs;
 
     // Practice loop wrap: when the final beat of the loop has been completed and the user
     // strikes the loop's opening beat, seamlessly wrap back to boundMin.
@@ -777,13 +1096,13 @@ class SequenceScoreFollower {
         _currentIndex == boundMax &&
         _matchedEventIndices.contains(boundMax)) {
       final loopStartSim = eventSimilarity(played, timeline[boundMin]);
-      if (loopStartSim >= 1.1 && (boundMin != boundMax || _playedHistory.length >= 2)) {
+      if (loopStartSim >= 1.0 && (boundMin != boundMax || _playedLog.length >= 2)) {
         _loopCount++;
         _currentIndex = boundMin;
         _sessionStartIndex = boundMin;
-        _playedHistory
+        _playedLog
           ..clear()
-          ..add(played);
+          ..add(_TimestampedPlayedEntry(timeMs: nowMs, event: played));
         _matchedEventIndices
           ..clear()
           ..add(boundMin);
@@ -795,26 +1114,12 @@ class SequenceScoreFollower {
       }
     }
 
-    // If the starting beat has not been matched yet and this event strongly explains it,
-    // lock onto it before advancing past it.
-    if (!_matchedEventIndices.contains(_currentIndex)) {
-      final curSim = eventSimilarity(played, timeline[_currentIndex]);
-      if (curSim >= 1.0) {
-        _matchedEventIndices.add(_currentIndex);
-        _stalledEventCount = 0;
-        _resetBeliefAround(_currentIndex);
-        return timeline[_currentIndex];
-      }
-    }
-
-    // Causal Online Forward-Viterbi belief update over [boundMin .. boundMax].
-    double globalBest = _negInf;
-    int globalBestIdx = _currentIndex;
-    for (var i = boundMin; i <= boundMax; i++) {
-      if (_belief[i] > globalBest) {
-        globalBest = _belief[i];
-        globalBestIdx = i;
-      }
+    // Lock onto the initial beat first if not yet matched.
+    if (!_matchedEventIndices.contains(_currentIndex) && curEmPre >= 0.90) {
+      _matchedEventIndices.add(_currentIndex);
+      _stalledEventCount = 0;
+      _resetBeliefAround(_currentIndex);
+      return timeline[_currentIndex];
     }
 
     final visMin = (limitRecoveryToVisible && visibleBounds != null)
@@ -824,9 +1129,6 @@ class SequenceScoreFollower {
         ? math.min(boundMax, visibleBounds.$2)
         : boundMax;
 
-    // When limitRecoveryToVisible is enabled, prune off-screen zombie belief paths so a
-    // repeated theme from an earlier/later page can never survive and teleport the cursor
-    // off-screen, while keeping a small local margin around _currentIndex for smooth paging.
     final activeMin = (limitRecoveryToVisible && visibleBounds != null)
         ? math.max(boundMin, math.min(visMin, _currentIndex - 2))
         : boundMin;
@@ -834,61 +1136,74 @@ class SequenceScoreFollower {
         ? math.min(boundMax, math.max(visMax, _currentIndex + 3))
         : boundMax;
 
+    // 1. Causal local Forward-Viterbi belief update over [activeMin .. activeMax].
+    double globalBest = _negInf;
+    int globalBestIdx = _currentIndex;
+    for (var i = activeMin; i <= activeMax; i++) {
+      if (_belief[i] > globalBest) {
+        globalBest = _belief[i];
+        globalBestIdx = i;
+      }
+    }
+
     final nextBelief = Float64List(n)..fillRange(0, n, _negInf);
     final nextStreak = Int32List(n);
 
     for (var j = activeMin; j <= activeMax; j++) {
       final em = eventSimilarity(played, timeline[j]);
+      final isCleanMatch = em >= 0.85;
       final dist = (j - globalBestIdx).abs();
 
-      // Background far-jump floor allows intentional skips/recovery after sustained
-      // multi-note agreement, while blocking off-screen jumps when limitRecoveryToVisible is on.
       double bestPrev = _negInf;
       int bestOrigin = -1; // -1 = far jump, 0 = stay, 1/2/3 = fwd step, -2 = back step
+
       final allowFarJump = !limitRecoveryToVisible ||
           (visibleBounds != null && j >= visMin && j <= visMax);
       if (allowFarJump && dist > 0) {
-        bestPrev = globalBest - (8.2 + math.min(9.0, dist * 0.10));
+        bestPrev = globalBest - (8.8 + math.min(10.0, dist * 0.12));
         bestOrigin = -1;
       }
 
-      // Stay on same beat: free on mismatched/extraneous notes so mistakes anchor belief in place,
-      // and gentle when re-striking or rolling notes of the current chord.
+      // Stay (0)
       final stayPen = em <= 0.0
           ? 0.0
-          : (dtMs < 240 && timeline[j].midiNotes.length > 1)
-              ? 0.20
-              : 0.45;
+          : (dtMs < 220 && timeline[j].midiNotes.length > 1)
+              ? 0.15
+              : 0.50;
       if (_belief[j] > _negInf / 2 && _belief[j] - stayPen > bestPrev) {
         bestPrev = _belief[j] - stayPen;
         bestOrigin = 0;
       }
-      // Step +1 (normal progression; heavily penalized on mismatch so wrong notes never drift)
-      final step1Pen = em <= 0.0 ? 1.60 : 0.0;
+
+      // Step +1 (normal beat progression)
+      final step1Pen = em <= 0.0 ? 1.75 : 0.0;
       if (j - 1 >= activeMin &&
           _belief[j - 1] > _negInf / 2 &&
           _belief[j - 1] - step1Pen > bestPrev) {
         bestPrev = _belief[j - 1] - step1Pen;
         bestOrigin = 1;
       }
-      // Step +2 (1 missed/masked fast note; blocked from drifting on mismatches)
-      final step2Pen = em <= 0.0 ? 2.80 : 1.20;
+
+      // Step +2 (1 skipped/masked note; adapts smoothly to playing pace)
+      final step2Pen = em <= 0.0 ? 3.00 : (dtMs > medIoiMs * 1.25 ? 1.05 : 1.30);
       if (j - 2 >= activeMin &&
           _belief[j - 2] > _negInf / 2 &&
           _belief[j - 2] - step2Pen > bestPrev) {
         bestPrev = _belief[j - 2] - step2Pen;
         bestOrigin = 2;
       }
-      // Step +3 (2 missed fast notes; blocked from drifting on mismatches)
-      final step3Pen = em <= 0.0 ? 4.50 : 2.65;
+
+      // Step +3 (2 skipped fast notes)
+      final step3Pen = em <= 0.0 ? 4.80 : 2.75;
       if (j - 3 >= activeMin &&
           _belief[j - 3] > _negInf / 2 &&
           _belief[j - 3] - step3Pen > bestPrev) {
         bestPrev = _belief[j - 3] - step3Pen;
         bestOrigin = 3;
       }
-      // Step -1 (tiny local step back; blocked from drifting on mismatches)
-      final stepBackPen = em <= 0.0 ? 3.50 : 2.80;
+
+      // Step -1 (tiny local step back; strongly resisted to prevent jitter)
+      final stepBackPen = em <= 0.0 ? 4.20 : 3.40;
       if (j + 1 <= activeMax &&
           _belief[j + 1] > _negInf / 2 &&
           _belief[j + 1] - stepBackPen > bestPrev) {
@@ -898,22 +1213,16 @@ class SequenceScoreFollower {
 
       if (bestPrev > _negInf / 2) {
         nextBelief[j] = bestPrev + em;
-        final isCleanMatch = em >= 0.90;
-        if (bestOrigin == 1 || bestOrigin == 2) {
-          final prevIdx = j - bestOrigin;
-          nextStreak[j] = isCleanMatch ? (_matchStreak[prevIdx] + 1) : 0;
-        } else if (bestOrigin == 3) {
-          nextStreak[j] = isCleanMatch ? (_matchStreak[j - 3] + 1) : 0;
+        if (bestOrigin == 1 || bestOrigin == 2 || bestOrigin == 3) {
+          nextStreak[j] = isCleanMatch ? (_matchStreak[j - bestOrigin] + 1) : 0;
         } else if (bestOrigin == 0) {
           nextStreak[j] = isCleanMatch ? _matchStreak[j] : math.max(0, _matchStreak[j] - 1);
         } else {
-          // Far jump or backward step starts a fresh sequential confirmation count.
           nextStreak[j] = isCleanMatch ? 1 : 0;
         }
       }
     }
 
-    // Normalize belief so max == 0.0 (and clear pruned off-screen entries)
     double maxVal = _negInf;
     int bestPos = _currentIndex;
     for (var j = activeMin; j <= activeMax; j++) {
@@ -934,9 +1243,8 @@ class SequenceScoreFollower {
     }
 
     final winEm = eventSimilarity(played, timeline[bestPos]);
-    final curEm = eventSimilarity(played, timeline[_currentIndex]);
-    final next1Em =
-        (_currentIndex + 1 <= boundMax) ? eventSimilarity(played, timeline[_currentIndex + 1]) : -1.0;
+    final curEm = curEmPre;
+    final next1Em = next1EmPre;
     _lastBestCandidateIndex = bestPos;
     _lastBestCandidateSim = winEm;
     _lastCurrentIndexSim = curEm;
@@ -969,60 +1277,109 @@ class SequenceScoreFollower {
       return timeline[_currentIndex];
     }
 
+    // 2. Smooth local progression & timestamped-sequence jump verification.
     if (bestPos != _currentIndex) {
       final delta = bestPos - _currentIndex;
       final beliefLead = _belief[bestPos] - _belief[_currentIndex];
       final streak = _matchStreak[bestPos];
 
-      // 1. Normal +1 beat progression: advance immediately on clean match.
+      // Priority 1: Normal +1 beat progression.
       if (delta == 1 && winEm >= 0.75) {
         return commitStep(bestPos);
       }
 
-      // 2. Local anchor protection: if the played note cleanly explains the very next beat (+1)
-      //    or the current beat (e.g. re-striking a chord or repeated bar), NEVER teleport away!
-      if (delta >= 2 || delta <= -1) {
-        if (next1Em >= 1.1 && _currentIndex + 1 <= boundMax) {
-          return commitStep(_currentIndex + 1);
+      // Priority 2: Local anchor protection (re-anchors diverged shadow paths so a stale
+      // competing path can never snap the cursor backward or forward later!).
+      if (next1Em >= 0.95 && _currentIndex + 1 <= activeMax) {
+        final diverged = (bestPos - (_currentIndex + 1)).abs() >= 2;
+        return commitStep(_currentIndex + 1, reanchorBelief: diverged);
+      }
+      if (curEm >= 0.95) {
+        _matchedEventIndices.add(_currentIndex);
+        _stalledEventCount = 0;
+        if ((bestPos - _currentIndex).abs() >= 3) {
+          _resetBeliefAround(_currentIndex);
         }
-        if (curEm >= 1.1) {
-          _matchedEventIndices.add(_currentIndex);
-          _stalledEventCount = 0;
-          return timeline[_currentIndex];
-        }
+        return timeline[_currentIndex];
       }
 
-      // 3. Single masked/skipped note (+2): allow immediate advance during fluent playing
-      //    when clearly matched, or require 2-note confirmation after a pause/fumble.
-      if (delta == 2 && winEm >= 1.0) {
-        final fluentSkip = dtMs < 700 && winEm >= 1.25 && (beliefLead >= 0.45 || _stalledEventCount >= 1);
-        final confirmedSkip = streak >= 2 && beliefLead >= 0.35;
+      // Priority 3: Single skipped/masked note (+2).
+      if (delta == 2 && winEm >= 0.90) {
+        final fluentSkip = dtMs < 750 &&
+            winEm >= 1.25 &&
+            (beliefLead >= 0.40 || _stalledEventCount >= 1);
+        final confirmedSkip = streak >= 2 && beliefLead >= 0.25;
         if (fluentSkip || confirmedSkip) {
           return commitStep(bestPos);
         }
       }
 
-      // 4. Medium / large / backward jumps require a genuine sequential forward-progressing
-      //    match streak at the new location (tracked inside the DP so there is zero extra lag
-      //    once belief overtakes the old anchor, while mistakes & wrong notes stay put!).
+      // Priority 4: Small local +3 catch-up (e.g. 2 masked fast notes).
+      if (delta == 3 && winEm >= 0.95 && streak >= 2 && beliefLead >= 0.60) {
+        return commitStep(bestPos);
+      }
+
+      // Priority 5: Larger forward or backward move -> verify against the recent timestamped
+      // played-MIDI list aligned over the visible/local score window!
       if (winEm >= 0.90) {
-        final requiredStreak = (delta == 3 || delta == -1)
-            ? 2
-            : (delta >= 4 && beliefLead >= 9.5)
-                ? 2
-                : 3;
-        final minLead = delta <= -2 ? 1.5 : (delta >= 4 ? 0.9 : 0.4);
-        if (streak >= requiredStreak && beliefLead >= minLead) {
-          return commitStep(bestPos, reanchorBelief: delta.abs() >= 4 || delta < 0);
+        final (seqEnd, seqScore, seqMc, localSeq) = _alignRecentWindow(
+          visMin: visMin,
+          visMax: visMax,
+          boundMin: boundMin,
+          maxEvents: 7,
+        );
+        final seqAgrees = (seqEnd - bestPos).abs() <= 1 && seqMc >= (delta > 0 ? 3 : 4);
+        final seqMargin = seqScore - localSeq;
+
+        if (delta > 0) {
+          final reqStreak = delta <= 6 ? 3 : 4;
+          if ((streak >= reqStreak &&
+                  beliefLead >= 1.20 &&
+                  seqAgrees &&
+                  seqMargin >= 2.20) ||
+              (_stalledEventCount >= 4 &&
+                  seqAgrees &&
+                  seqMc >= 4 &&
+                  seqMargin >= 3.20)) {
+            return commitStep(bestPos, reanchorBelief: true);
+          }
+        } else {
+          // Backward moves require unambiguous 4-note sequential confirmation.
+          if (streak >= 4 &&
+              beliefLead >= 3.00 &&
+              seqAgrees &&
+              seqMc >= 4 &&
+              seqMargin >= 3.50) {
+            return commitStep(bestPos, reanchorBelief: true);
+          }
         }
       }
-    } else if (winEm >= 1.0) {
+    } else if (winEm >= 0.95) {
       _matchedEventIndices.add(_currentIndex);
       _stalledEventCount = 0;
       return timeline[_currentIndex];
     }
 
+    // 3. Stalled recovery fallback: if the player genuinely jumped to another spot on screen
+    //    and played a clear multi-note sequence there, lock onto the aligned timestamped sequence.
     _stalledEventCount++;
+    if (_stalledEventCount >= 5 && _playedLog.length >= 4) {
+      final (seqEnd, seqScore, seqMc, localSeq) = _alignRecentWindow(
+        visMin: visMin,
+        visMax: visMax,
+        boundMin: boundMin,
+        maxEvents: 8,
+      );
+      final delta = seqEnd - _currentIndex;
+      if (delta != 0 && eventSimilarity(played, timeline[seqEnd]) >= 0.95) {
+        final reqMc = (delta >= 1 && delta <= 5) ? 3 : 4;
+        final reqMargin = (delta >= 1 && delta <= 5) ? 2.00 : 3.50;
+        if (seqMc >= reqMc && (seqScore - localSeq) >= reqMargin) {
+          return commitStep(seqEnd, reanchorBelief: true);
+        }
+      }
+    }
+
     return null;
   }
 }

@@ -10,11 +10,13 @@ import '../services/settings_service.dart';
 class DisplaySettingsSheet extends StatelessWidget {
   final AppSettings settings;
   final bool showReaderControls;
+  final bool isMicFollowActive;
 
   const DisplaySettingsSheet({
     super.key,
     required this.settings,
     this.showReaderControls = true,
+    this.isMicFollowActive = false,
   });
 
   @override
@@ -132,15 +134,23 @@ class DisplaySettingsSheet extends StatelessWidget {
                       value: settings.showPlayheadCursor,
                       onChanged: settings.setShowPlayheadCursor,
                     ),
-                    CheckboxListTile(
+                    SwitchListTile(
                       contentPadding: EdgeInsets.zero,
-                      controlAffinity: ListTileControlAffinity.trailing,
+                      title: const Text('Show Detected Notes on Cursor'),
+                      subtitle: const Text(
+                        'Display the note names currently heard next to the cursor during Mic & MIDI Follow',
+                      ),
+                      value: settings.showCursorDetectedNotes,
+                      onChanged: settings.setShowCursorDetectedNotes,
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
                       title: const Text('Limit Stuck Recovery to Screen'),
                       subtitle: const Text(
                         'When Mic Follow gets stuck, only search notes currently visible on screen',
                       ),
                       value: settings.limitRecoveryToScreen,
-                      onChanged: (v) => settings.setLimitRecoveryToScreen(v ?? false),
+                      onChanged: settings.setLimitRecoveryToScreen,
                     ),
                   ],
                   if (!settings.horizontalStaveStrip) ...[
@@ -158,12 +168,24 @@ class DisplaySettingsSheet extends StatelessWidget {
                       value: settings.staveFocusMode,
                       onChanged: settings.setStaveFocusMode,
                     ),
+                    if (isMicFollowActive && settings.continuousScroll)
+                      SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Half-Page Turn (Landscape)'),
+                        subtitle: const Text(
+                          'During landscape Mic Follow, turns the left half near the end of a stave and the right half near the middle (enables Stave-Snap)',
+                        ),
+                        value: settings.halfPageTurn,
+                        onChanged: settings.setHalfPageTurn,
+                      ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
-                      title: const Text('Vertical Scroll'),
-                      subtitle: const Text('Scroll continuously down pages instead of flipping sideways'),
-                      value: settings.continuousScroll,
-                      onChanged: settings.setContinuousScroll,
+                      title: const Text('Page Flip'),
+                      subtitle: const Text(
+                        'Flip pages sideways instead of scrolling continuously vertically',
+                      ),
+                      value: !settings.continuousScroll,
+                      onChanged: (flip) => settings.setContinuousScroll(!flip),
                     ),
                     if (MediaQuery.sizeOf(context).shortestSide >= 600 && !settings.continuousScroll)
                       SwitchListTile(

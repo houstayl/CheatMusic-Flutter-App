@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../screens/composers_store_screen.dart';
+
 /// Official CheatMusic community & custom conversion links + native URL launcher.
 class ExternalLinkService {
   static const String websiteUrl = 'https://cheatmusic.org';
@@ -52,7 +54,7 @@ class ExternalLinkService {
     return opened;
   }
 
-  /// Show a modal bottom sheet featuring CheatMusic's website, Patreon & Custom Conversion links.
+  /// Show a modal bottom sheet featuring CheatMusic's Composers Store, website, Patreon & Custom Conversion links.
   static void showLinksSheet(BuildContext context) {
     showModalBottomSheet<void>(
       context: context,
@@ -76,7 +78,7 @@ class ExternalLinkService {
   }
 }
 
-/// Reusable card list linking to CheatMusic website, Patreon, Custom Conversion, and Sight Reading Trainer.
+/// Reusable card list linking to the Composers Store, CheatMusic website, Patreon, Custom Conversion, and Sight Reading Trainer.
 class CheatMusicLinksSection extends StatelessWidget {
   final bool showDragHandle;
   final bool compact;
@@ -86,6 +88,18 @@ class CheatMusicLinksSection extends StatelessWidget {
     this.showDragHandle = false,
     this.compact = false,
   });
+
+  void _openComposersStore(BuildContext context) {
+    final nav = Navigator.of(context);
+    if (showDragHandle && nav.canPop()) {
+      nav.pop();
+    }
+    nav.push(
+      MaterialPageRoute<void>(
+        builder: (_) => const ComposersStoreScreen(),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -110,6 +124,16 @@ class CheatMusicLinksSection extends StatelessWidget {
           'CheatMusic Community',
           style: (compact ? theme.textTheme.titleSmall : theme.textTheme.titleMedium)
               ?.copyWith(fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 8),
+        _LinkCard(
+          icon: Icons.storefront_rounded,
+          iconColor: const Color(0xFFBA68C8),
+          title: 'Composers Store',
+          subtitle: 'Browse composer .cmusic bundles on cheatmusic.org',
+          trailingIcon: Icons.chevron_right_rounded,
+          onTap: () => _openComposersStore(context),
+          compact: compact,
         ),
         const SizedBox(height: 8),
         _LinkCard(
@@ -157,7 +181,9 @@ class _LinkCard extends StatelessWidget {
   final Color iconColor;
   final String title;
   final String subtitle;
-  final String url;
+  final String? url;
+  final VoidCallback? onTap;
+  final IconData trailingIcon;
   final bool compact;
 
   const _LinkCard({
@@ -165,7 +191,9 @@ class _LinkCard extends StatelessWidget {
     required this.iconColor,
     required this.title,
     required this.subtitle,
-    required this.url,
+    this.url,
+    this.onTap,
+    this.trailingIcon = Icons.open_in_new_rounded,
     this.compact = false,
   });
 
@@ -178,7 +206,7 @@ class _LinkCard extends StatelessWidget {
       color: theme.colorScheme.surfaceContainerHigh,
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       child: InkWell(
-        onTap: () => ExternalLinkService.openUrl(context, url),
+        onTap: onTap ?? (url != null ? () => ExternalLinkService.openUrl(context, url!) : null),
         child: Padding(
           padding: EdgeInsets.symmetric(
             horizontal: 14,
@@ -219,7 +247,7 @@ class _LinkCard extends StatelessWidget {
               ),
               const SizedBox(width: 8),
               Icon(
-                Icons.open_in_new_rounded,
+                trailingIcon,
                 size: 18,
                 color: theme.colorScheme.onSurfaceVariant,
               ),

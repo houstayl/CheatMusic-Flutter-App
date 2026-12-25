@@ -32,7 +32,6 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
   late List<ComposerPack> _packs;
   ComposerCatalogSource _source = ComposerCatalogSource.bundled;
   bool _refreshing = false;
-  ComposerEra? _selectedEra;
 
   @override
   void initState() {
@@ -83,30 +82,12 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
 
   List<ComposerPack> get _filteredPacks {
     final query = _searchController.text.trim().toLowerCase();
+    if (query.isEmpty) return _packs;
     return _packs.where((pack) {
-      if (_selectedEra != null && pack.era != _selectedEra) {
-        return false;
-      }
-      if (query.isEmpty) return true;
       return pack.name.toLowerCase().contains(query) ||
           pack.summary.toLowerCase().contains(query) ||
-          pack.era.label.toLowerCase().contains(query);
+          pack.statsDescription.toLowerCase().contains(query);
     }).toList(growable: false);
-  }
-
-  Color _eraAccent(ComposerEra era) {
-    switch (era) {
-      case ComposerEra.baroque:
-        return const Color(0xFFFFB74D);
-      case ComposerEra.classical:
-        return const Color(0xFF4FC3F7);
-      case ComposerEra.romantic:
-        return const Color(0xFFBA68C8);
-      case ComposerEra.modern:
-        return const Color(0xFF4DB6AC);
-      case ComposerEra.other:
-        return const Color(0xFF90A4AE);
-    }
   }
 
   String _initials(String name) {
@@ -260,20 +241,6 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
                         contentPadding: const EdgeInsets.symmetric(vertical: 0, horizontal: 16),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    SizedBox(
-                      width: double.infinity,
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            _eraChip('All (${_packs.length})', null),
-                            for (final era in ComposerEra.values)
-                              if (_packs.any((p) => p.era == era)) _eraChip(era.label, era),
-                          ],
-                        ),
-                      ),
-                    ),
                   ],
                 ),
               ),
@@ -294,7 +261,7 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          'No composers match your filter',
+                          'No composers match your search',
                           textAlign: TextAlign.center,
                           style: theme.textTheme.titleMedium,
                         ),
@@ -302,9 +269,9 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
                         TextButton(
                           onPressed: () {
                             _searchController.clear();
-                            setState(() => _selectedEra = null);
+                            setState(() {});
                           },
-                          child: const Text('Reset Filters'),
+                          child: const Text('Clear Search'),
                         ),
                       ],
                     ),
@@ -319,11 +286,10 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
                   separatorBuilder: (_, _) => const SizedBox(height: 8),
                   itemBuilder: (context, index) {
                     final pack = visiblePacks[index];
-                    final accent = _eraAccent(pack.era);
                     return _ComposerPackCard(
                       pack: pack,
                       initials: _initials(pack.name),
-                      accentColor: accent,
+                      accentColor: theme.colorScheme.primary,
                       onOpen: () => ExternalLinkService.openUrl(context, pack.productUrl),
                     );
                   },
@@ -331,18 +297,6 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
               ),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _eraChip(String label, ComposerEra? era) {
-    return Padding(
-      padding: const EdgeInsets.only(right: 8),
-      child: ChoiceChip(
-        label: Text(label),
-        selected: _selectedEra == era,
-        onSelected: (_) => setState(() => _selectedEra = era),
-        visualDensity: VisualDensity.compact,
       ),
     );
   }

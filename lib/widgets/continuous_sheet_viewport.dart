@@ -19,17 +19,73 @@ class _ViewportCamera extends ChangeNotifier {
   double scrollY = 0.0;
   double panX = 0.0;
 
+  // Half-page turning split state (left half and right half show different vertical scroll offsets).
+  double? leftScrollY;
+  double? rightScrollY;
+  int? leftHalfSegmentIndex;
+  int? rightHalfSegmentIndex;
+
+  bool get isHalfPageSplit =>
+      leftScrollY != null &&
+      rightScrollY != null &&
+      ((leftScrollY! - rightScrollY!).abs() > 0.5 ||
+          (leftHalfSegmentIndex != null &&
+              rightHalfSegmentIndex != null &&
+              leftHalfSegmentIndex != rightHalfSegmentIndex));
+
   // Live Add-Mode drag-box state (in native page image coordinates).
   int? drawPageIndex;
   Offset? drawStartImg;
   Offset? drawEndImg;
   Offset? drawFingerScreen;
 
+  // Live cursor-handle drag state.
+  bool isDraggingCursor = false;
+
+  void setDraggingCursor(bool dragging) {
+    if (isDraggingCursor == dragging) return;
+    isDraggingCursor = dragging;
+    notifyListeners();
+  }
+
   void update({required double zoom, required double scrollY, required double panX}) {
-    if (this.zoom == zoom && this.scrollY == scrollY && this.panX == panX) return;
+    final hadSplit = leftScrollY != null || rightScrollY != null;
+    if (!hadSplit && this.zoom == zoom && this.scrollY == scrollY && this.panX == panX) return;
     this.zoom = zoom;
     this.scrollY = scrollY;
     this.panX = panX;
+    leftScrollY = null;
+    rightScrollY = null;
+    leftHalfSegmentIndex = null;
+    rightHalfSegmentIndex = null;
+    notifyListeners();
+  }
+
+  void updateHalfPage({
+    required double leftY,
+    required double rightY,
+    required int leftSegment,
+    required int rightSegment,
+  }) {
+    zoom = 1.0;
+    panX = 0.0;
+    scrollY = rightY;
+    leftScrollY = leftY;
+    rightScrollY = rightY;
+    leftHalfSegmentIndex = leftSegment;
+    rightHalfSegmentIndex = rightSegment;
+    notifyListeners();
+  }
+
+  void clearHalfPage({double? syncScrollY}) {
+    if (leftScrollY == null && rightScrollY == null) return;
+    if (syncScrollY != null) {
+      scrollY = syncScrollY;
+    }
+    leftScrollY = null;
+    rightScrollY = null;
+    leftHalfSegmentIndex = null;
+    rightHalfSegmentIndex = null;
     notifyListeners();
   }
 
@@ -62,6 +118,7 @@ class ContinuousSheetViewport extends StatefulWidget {
   final ReaderMode mode;
   final bool autoCenter;
   final bool staveFocusMode;
+  final bool halfPageTurnActive;
   final StaveFocusArea? activeFocusArea;
   final int? selectedPageIndex;
   final CmusicFeature? selectedFeature;
@@ -70,6 +127,8 @@ class ContinuousSheetViewport extends StatefulWidget {
   final int? activeEventIndex;
   final bool showPlayedNoteBoxes;
   final bool showPlayheadCursor;
+  final bool showCursorDetectedNotes;
+  final String detectedNotesLabel;
   final Set<int> matchedEventIndices;
   final Set<int> skippedEventIndices;
   final int? initialPageIndex;
@@ -93,6 +152,7 @@ class ContinuousSheetViewport extends StatefulWidget {
     required this.mode,
     required this.autoCenter,
     required this.staveFocusMode,
+    this.halfPageTurnActive = false,
     required this.activeFocusArea,
     required this.selectedPageIndex,
     required this.selectedFeature,
@@ -101,6 +161,8 @@ class ContinuousSheetViewport extends StatefulWidget {
     this.activeEventIndex,
     this.showPlayedNoteBoxes = false,
     this.showPlayheadCursor = true,
+    this.showCursorDetectedNotes = false,
+    this.detectedNotesLabel = '',
     this.matchedEventIndices = const {},
     this.skippedEventIndices = const {},
     this.initialPageIndex,
@@ -136,8 +198,16 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   double _gestureDocAnchorY = 0.0;
   bool _wasPinching = false;
   bool _isDrawingBox = false;
+  bool _isDraggingCursor = false;
+  int? _lastDraggedEventIndex;
+  Offset? _lastPointerDownLocalPos;
+  bool _pendingHalfPageFlick = false;
+  Offset? _halfPageDragStartFocal;
+  Offset? _halfPageDragLastFocal;
+  bool _interactionActive = false;
   bool _pendingScrollSnap = false;
   Offset? _doubleTapPos;
+  HalfPageTurnState? _halfPageState;
 
   late List<MusicHorizontalBounds> _cachedBounds;
   late List<double> _nativeWidths;
@@ -153,6 +223,16 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
 
   late final AnimationController _flingController;
   AnimationController? _zoomAnimController;
+  AnimationController? _halfTurnAnimController;
+
+  /// Current half-page split state (null when inactive or unsplit).
+  HalfPageTurnState? get halfPageTurnState => _halfPageState;
+
+  void _setInteractionActive(bool active) {
+    if (_interactionActive == active) return;
+    _interactionActive = active;
+    widget.onInteractionChanged(active);
+  }
 
   @override
   void initState() {
@@ -162,7 +242,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
       ..addListener(_onFlingTick)
       ..addStatusListener((status) {
         if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
-          widget.onInteractionChanged(false);
+          _setInteractionActive(false);
           if (_pendingScrollSnap) {
             _pendingScrollSnap = false;
             widget.onScrollSettled();
@@ -176,6 +256,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   void didUpdateWidget(covariant ContinuousSheetViewport oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.document != widget.document) {
+      clearHalfPageSplit();
       _initDocumentBounds();
       _layoutViewport = Size.zero;
     }
@@ -186,12 +267,20 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
       _isDrawingBox = false;
       _camera.clearDraw();
     }
+    if (oldWidget.halfPageTurnActive && !widget.halfPageTurnActive) {
+      clearHalfPageSplit();
+    }
   }
 
   @override
   void dispose() {
+    if (_interactionActive) {
+      _interactionActive = false;
+      widget.onInteractionChanged(false);
+    }
     _flingController.dispose();
     _zoomAnimController?.dispose();
+    _halfTurnAnimController?.dispose();
     _camera.dispose();
     super.dispose();
   }
@@ -211,8 +300,12 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   }
 
   void _stopAnimations() {
-    if (_flingController.isAnimating) _flingController.stop();
+    if (_flingController.isAnimating) {
+      _flingController.stop();
+      _setInteractionActive(false);
+    }
     if (_zoomAnimController?.isAnimating == true) _zoomAnimController!.stop();
+    if (_halfTurnAnimController?.isAnimating == true) _halfTurnAnimController!.stop();
   }
 
   void _syncManualEventReport() {
@@ -233,7 +326,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     if ((_flingController.value <= 0 && nextY == 0) ||
         (_flingController.value >= maxY && nextY == maxY)) {
       _flingController.stop();
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       if (_pendingScrollSnap) {
         _pendingScrollSnap = false;
         widget.onScrollSettled();
@@ -427,6 +520,190 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     scrollToNativePoint(pIdx, nativeY, viewportFracY: 0.38, animate: animate);
   }
 
+  double? _scrollYForSegment(int segmentIndex) {
+    final segments = widget.segments;
+    if (segments.isEmpty || _baseTops.isEmpty || _layoutViewport.isEmpty) return null;
+    final idx = segmentIndex.clamp(0, segments.length - 1);
+    final seg = segments[idx];
+    final pIdx = seg.pageIndex.clamp(0, _baseTops.length - 1);
+    final centerY = (seg.coreTopY + seg.coreBottomY) * 0.5;
+    final fracY = (centerY / math.max(1.0, _nativeHeights[pIdx])).clamp(0.0, 1.0);
+    final docCenterY = _baseTops[pIdx] + fracY * _baseHeights[pIdx];
+    return (docCenterY - _layoutViewport.height / 2.0).clamp(0.0, _maxScrollY(1.0));
+  }
+
+  /// Exit any active half-page split cleanly, returning to unified full-width vertical scrolling.
+  void clearHalfPageSplit() {
+    _halfTurnAnimController?.stop();
+    _halfPageState = null;
+    _camera.clearHalfPage();
+  }
+
+  int _closestSegmentAtViewportCenter({int fallback = 0}) {
+    final segments = widget.segments;
+    if (segments.isEmpty) return 0;
+    final anchor = getCurrentVerticalAnchor(viewportFracY: 0.5);
+    if (anchor == null) return fallback.clamp(0, segments.length - 1);
+    final (pageIdx, nativeY) = anchor;
+    int bestSeg = -1;
+    double bestDist = double.infinity;
+    for (var i = 0; i < segments.length; i++) {
+      final seg = segments[i];
+      if (seg.pageIndex != pageIdx) continue;
+      final centerY = (seg.coreTopY + seg.coreBottomY) * 0.5;
+      final d = (centerY - nativeY).abs();
+      if (d < bestDist) {
+        bestDist = d;
+        bestSeg = i;
+      }
+    }
+    if (bestSeg >= 0) return bestSeg;
+    final firstAtOrAfter = segments.indexWhere((s) => s.pageIndex >= pageIdx);
+    return firstAtOrAfter >= 0 ? firstAtOrAfter : segments.length - 1;
+  }
+
+  void _animateHalfPageTo(
+    HalfPageTurnState nextState, {
+    required bool animate,
+    int? reportedPageOverride,
+  }) {
+    final segments = widget.segments;
+    if (segments.isEmpty || _baseTops.isEmpty || _layoutViewport.isEmpty) return;
+
+    final targetLeftY = _scrollYForSegment(nextState.leftStaveIndex);
+    final targetRightY = _scrollYForSegment(nextState.rightStaveIndex);
+    if (targetLeftY == null || targetRightY == null) return;
+
+    final prevLeftY = _camera.leftScrollY ?? _camera.scrollY;
+    final prevRightY = _camera.rightScrollY ?? _camera.scrollY;
+    final stateChanged = nextState != _halfPageState;
+    _halfPageState = nextState;
+
+    // Ensure pages shown in both halves are requested/decoded ahead of time.
+    final leftPage = segments[nextState.leftStaveIndex].pageIndex;
+    final rightPage = segments[nextState.rightStaveIndex].pageIndex;
+    widget.requestPage(leftPage);
+    if (rightPage != leftPage) widget.requestPage(rightPage);
+    _reportedPage = (reportedPageOverride ?? leftPage).clamp(0, _baseTops.length - 1);
+
+    final deltaLeft = (targetLeftY - prevLeftY).abs();
+    final deltaRight = (targetRightY - prevRightY).abs();
+    if (!stateChanged && deltaLeft < 1.5 && deltaRight < 1.5 && _camera.zoom == 1.0) {
+      return;
+    }
+
+    _pendingScrollSnap = false;
+    _stopAnimations();
+
+    if (!animate || (deltaLeft < 1.5 && deltaRight < 1.5 && (_camera.zoom - 1.0).abs() < 0.01)) {
+      if (nextState.isSplit) {
+        _camera.updateHalfPage(
+          leftY: targetLeftY,
+          rightY: targetRightY,
+          leftSegment: nextState.leftStaveIndex,
+          rightSegment: nextState.rightStaveIndex,
+        );
+      } else {
+        _camera.update(zoom: 1.0, scrollY: targetRightY, panX: 0.0);
+      }
+      return;
+    }
+
+    _halfTurnAnimController?.dispose();
+    _halfTurnAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    );
+    final curve = CurvedAnimation(
+      parent: _halfTurnAnimController!,
+      curve: Curves.easeOutCubic,
+    );
+    curve.addListener(() {
+      final t = curve.value;
+      final curL = ui.lerpDouble(prevLeftY, targetLeftY, t)!;
+      final curR = ui.lerpDouble(prevRightY, targetRightY, t)!;
+      _camera.updateHalfPage(
+        leftY: curL,
+        rightY: curR,
+        leftSegment: nextState.leftStaveIndex,
+        rightSegment: nextState.rightStaveIndex,
+      );
+    });
+    _halfTurnAnimController!.addStatusListener((status) {
+      if (status == AnimationStatus.completed && !nextState.isSplit) {
+        _camera.clearHalfPage(syncScrollY: targetRightY);
+      }
+    });
+    _halfTurnAnimController!.forward();
+  }
+
+  /// Manually step the half-page split forward (`delta > 0`) or backward (`delta < 0`)
+  /// via edge taps, flicks, bottom buttons, or Bluetooth page-turner pedals.
+  HalfPageTurnState? stepHalfPage(
+    int delta, {
+    bool animate = true,
+    int? fallbackStaveIndex,
+  }) {
+    final segments = widget.segments;
+    if (segments.isEmpty || _baseTops.isEmpty || _layoutViewport.isEmpty) return null;
+
+    final baseState = _halfPageState ??
+        HalfPageTurnState.single(
+          _closestSegmentAtViewportCenter(fallback: fallbackStaveIndex ?? 0),
+        );
+    final nextState = baseState.step(delta, totalStaves: segments.length);
+    final primarySeg = delta >= 0 ? nextState.leftStaveIndex : nextState.rightStaveIndex;
+    _animateHalfPageTo(
+      nextState,
+      animate: animate,
+      reportedPageOverride: segments[primarySeg].pageIndex,
+    );
+    return nextState;
+  }
+
+  /// Apply Stave-Snap landscape half-page turning for [event].
+  ///
+  /// - Near the end of stave `S`, turns the **left half** to stave `S + 1`.
+  /// - Approaching the middle of stave `S + 1`, turns the **right half** to stave `S + 1`.
+  void applyHalfPageForEvent(
+    ScoreBeatEvent event, {
+    bool animate = true,
+    bool resetToSingle = false,
+  }) {
+    final segments = widget.segments;
+    if (segments.isEmpty || _baseTops.isEmpty || _layoutViewport.isEmpty) return;
+
+    final segIdx = event.segmentIndex.clamp(0, segments.length - 1);
+    int remainingOnStave = 0;
+    final timeline = widget.timeline;
+    for (var i = event.index + 1; i < timeline.length; i++) {
+      if (timeline[i].segmentIndex == segIdx) {
+        remainingOnStave++;
+        if (remainingOnStave >= 2) break;
+      } else if (timeline[i].segmentIndex > segIdx) {
+        break;
+      }
+    }
+
+    final HalfPageTurnState nextState;
+    if (resetToSingle || _halfPageState == null) {
+      nextState = HalfPageTurnState.single(segIdx);
+    } else {
+      nextState = _halfPageState!.advance(
+        eventStaveIndex: segIdx,
+        fracX: event.segmentFracX,
+        totalStaves: segments.length,
+        remainingEventsOnStave: remainingOnStave,
+      );
+    }
+
+    _animateHalfPageTo(
+      nextState,
+      animate: animate,
+      reportedPageOverride: event.pageIndex,
+    );
+  }
+
   /// Find the first [ScoreBeatEvent] belonging to the stave currently closest to the reading band.
   int findClosestEventAtViewport() {
     final timeline = widget.timeline;
@@ -467,30 +744,50 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     final segments = widget.segments;
     if (timeline.isEmpty || _baseTops.isEmpty || _layoutViewport.isEmpty) return null;
     final z = _camera.zoom;
+    final isSplit = _camera.isHalfPageSplit;
     final visTopDocY = _camera.scrollY / z;
     final visBottomDocY = (_camera.scrollY + _layoutViewport.height) / z;
+    final leftTopDocY = isSplit ? _camera.leftScrollY! : visTopDocY;
+    final leftBotDocY = isSplit ? (_camera.leftScrollY! + _layoutViewport.height) : visBottomDocY;
+    final splitMinSeg = _halfPageState != null
+        ? math.min(_halfPageState!.leftStaveIndex, _halfPageState!.rightStaveIndex)
+        : null;
+    final splitMaxSeg = _halfPageState != null
+        ? math.max(_halfPageState!.leftStaveIndex, _halfPageState!.rightStaveIndex)
+        : null;
+
     int? first;
     int? last;
     for (var i = 0; i < timeline.length; i++) {
       final ev = timeline[i];
       if (ev.pageIndex < 0 || ev.pageIndex >= _baseTops.length) continue;
-      double nativeTopY;
-      double nativeBottomY;
-      if (ev.segmentIndex >= 0 && ev.segmentIndex < segments.length) {
-        final seg = segments[ev.segmentIndex];
-        nativeTopY = seg.coreTopY;
-        nativeBottomY = seg.coreBottomY;
-      } else if (ev.notes.isNotEmpty) {
-        nativeTopY = ev.notes.first.topleft.y;
-        nativeBottomY = ev.notes.first.bottomright.y;
-      } else {
-        nativeTopY = 0.0;
-        nativeBottomY = _nativeHeights[ev.pageIndex];
+      bool visible = splitMinSeg != null &&
+          splitMaxSeg != null &&
+          ev.segmentIndex >= splitMinSeg &&
+          ev.segmentIndex <= splitMaxSeg;
+      if (!visible) {
+        double nativeTopY;
+        double nativeBottomY;
+        if (ev.segmentIndex >= 0 && ev.segmentIndex < segments.length) {
+          final seg = segments[ev.segmentIndex];
+          nativeTopY = seg.coreTopY;
+          nativeBottomY = seg.coreBottomY;
+        } else if (ev.notes.isNotEmpty) {
+          nativeTopY = ev.notes.first.topleft.y;
+          nativeBottomY = ev.notes.first.bottomright.y;
+        } else {
+          nativeTopY = 0.0;
+          nativeBottomY = _nativeHeights[ev.pageIndex];
+        }
+        final pH = math.max(1.0, _nativeHeights[ev.pageIndex]);
+        final evTopDocY =
+            _baseTops[ev.pageIndex] + (nativeTopY / pH).clamp(0.0, 1.0) * _baseHeights[ev.pageIndex];
+        final evBotDocY = _baseTops[ev.pageIndex] +
+            (nativeBottomY / pH).clamp(0.0, 1.0) * _baseHeights[ev.pageIndex];
+        visible = (evBotDocY >= visTopDocY && evTopDocY <= visBottomDocY) ||
+            (isSplit && evBotDocY >= leftTopDocY && evTopDocY <= leftBotDocY);
       }
-      final pH = math.max(1.0, _nativeHeights[ev.pageIndex]);
-      final evTopDocY = _baseTops[ev.pageIndex] + (nativeTopY / pH).clamp(0.0, 1.0) * _baseHeights[ev.pageIndex];
-      final evBotDocY = _baseTops[ev.pageIndex] + (nativeBottomY / pH).clamp(0.0, 1.0) * _baseHeights[ev.pageIndex];
-      if (evBotDocY >= visTopDocY && evTopDocY <= visBottomDocY) {
+      if (visible) {
         first ??= i;
         last = i;
       }
@@ -545,6 +842,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   void jumpToPage(int pageIndex) {
     if (_baseTops.isEmpty) return;
     _pendingScrollSnap = false;
+    clearHalfPageSplit();
     _stopAnimations();
     final idx = pageIndex.clamp(0, _baseTops.length - 1);
     final z = _camera.zoom;
@@ -576,6 +874,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     if (_baseTops.isEmpty || _layoutViewport.isEmpty) return;
     final pIdx = area.pageIndex.clamp(0, _baseTops.length - 1);
     _pendingScrollSnap = false;
+    clearHalfPageSplit();
     _stopAnimations();
 
     // Reset horizontal pan and zoom cleanly to 1.0 so the auto-centered grand staff fills width.
@@ -657,9 +956,222 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     }
   }
 
+  Offset _pageToScreenWithCamera(
+    int pageIndex,
+    Offset imgPt, {
+    required double zoom,
+    required double scrollY,
+    required double panX,
+  }) {
+    final scaledW = _layoutViewport.width * zoom;
+    final norm = _normCropRects[pageIndex];
+    final nw = _nativeWidths[pageIndex];
+    final nh = _nativeHeights[pageIndex];
+    final fx = ((imgPt.dx / nw) - norm.left) / math.max(1e-6, norm.width);
+    final fy = ((imgPt.dy / nh) - norm.top) / math.max(1e-6, norm.height);
+    final sx = fx * scaledW - panX;
+    final sy = (_baseTops[pageIndex] + fy * _baseHeights[pageIndex]) * zoom - scrollY;
+    return Offset(sx, sy);
+  }
+
+  (int, Offset)? _screenToPageWithCamera(
+    Offset screenPos, {
+    required double zoom,
+    required double scrollY,
+    required double panX,
+  }) {
+    if (_baseTops.isEmpty || _layoutViewport.isEmpty) return null;
+    final scaledW = _layoutViewport.width * zoom;
+    final docY = (scrollY + screenPos.dy) / zoom;
+    for (var i = 0; i < _baseTops.length; i++) {
+      final top = _baseTops[i];
+      final h = _baseHeights[i];
+      if (docY >= top && docY <= top + h) {
+        final norm = _normCropRects[i];
+        final nativeW = _nativeWidths[i];
+        final nativeH = _nativeHeights[i];
+        final fracX = ((screenPos.dx + panX) / scaledW).clamp(0.0, 1.0);
+        final fracY = ((docY - top) / math.max(1.0, h)).clamp(0.0, 1.0);
+        return (
+          i,
+          Offset(
+            (norm.left + fracX * norm.width) * nativeW,
+            (norm.top + fracY * norm.height) * nativeH,
+          ),
+        );
+      }
+    }
+    return null;
+  }
+
+  /// Return `(topPt, botPt)` of the active draggable Mic/MIDI playhead cursor in viewport space.
+  (Offset, Offset)? _activeCursorScreenSpan() {
+    if (widget.mode != ReaderMode.view ||
+        !widget.showPlayheadCursor ||
+        widget.activeEventIndex == null ||
+        widget.timeline.isEmpty ||
+        _baseTops.isEmpty ||
+        _layoutViewport.isEmpty) {
+      return null;
+    }
+    final evIdx = widget.activeEventIndex!;
+    if (evIdx < 0 || evIdx >= widget.timeline.length) return null;
+    final ev = widget.timeline[evIdx];
+    final pIdx = ev.pageIndex;
+    if (pIdx < 0 || pIdx >= _baseTops.length) return null;
+
+    double zoom = _camera.zoom;
+    double scrollY = _camera.scrollY;
+    double panX = _camera.panX;
+    if (_camera.isHalfPageSplit) {
+      zoom = 1.0;
+      panX = 0.0;
+      if (ev.segmentIndex == _camera.leftHalfSegmentIndex) {
+        scrollY = _camera.leftScrollY!;
+      } else if (ev.segmentIndex == _camera.rightHalfSegmentIndex) {
+        scrollY = _camera.rightScrollY!;
+      } else {
+        return null;
+      }
+    }
+
+    double staveTopY;
+    double staveBotY;
+    if (ev.segmentIndex >= 0 && ev.segmentIndex < widget.segments.length) {
+      final seg = widget.segments[ev.segmentIndex];
+      staveTopY = seg.coreTopY;
+      staveBotY = seg.coreBottomY;
+    } else if (ev.notes.isNotEmpty) {
+      final ys = ev.notes.map((n) => n.center.y);
+      staveTopY = ys.reduce(math.min) - 40.0;
+      staveBotY = ys.reduce(math.max) + 40.0;
+    } else {
+      staveTopY = 0.0;
+      staveBotY = _nativeHeights[pIdx];
+    }
+
+    final topPt = _pageToScreenWithCamera(
+      pIdx,
+      Offset(ev.nativeX, staveTopY),
+      zoom: zoom,
+      scrollY: scrollY,
+      panX: panX,
+    );
+    final botPt = _pageToScreenWithCamera(
+      pIdx,
+      Offset(ev.nativeX, staveBotY),
+      zoom: zoom,
+      scrollY: scrollY,
+      panX: panX,
+    );
+    return (topPt, botPt);
+  }
+
+  bool _hitTestsCursorHandle(Offset localPos) {
+    final span = _activeCursorScreenSpan();
+    if (span == null) return false;
+    final (topPt, botPt) = span;
+    return (localPos.dx - topPt.dx).abs() <= 28.0 &&
+        localPos.dy >= topPt.dy - 32.0 &&
+        localPos.dy <= botPt.dy + 28.0;
+  }
+
+  int? _findClosestEventAtScreenPos(Offset localPos) {
+    final timeline = widget.timeline;
+    if (timeline.isEmpty || _baseTops.isEmpty || _layoutViewport.isEmpty) return null;
+
+    if (_camera.isHalfPageSplit) {
+      final onLeftHalf = localPos.dx < _layoutViewport.width * 0.5;
+      final targetSeg = onLeftHalf ? _camera.leftHalfSegmentIndex : _camera.rightHalfSegmentIndex;
+      final scrollY = onLeftHalf ? _camera.leftScrollY! : _camera.rightScrollY!;
+      final hit = _screenToPageWithCamera(localPos, zoom: 1.0, scrollY: scrollY, panX: 0.0);
+      if (hit == null || targetSeg == null) return null;
+      final (_, imgPos) = hit;
+      int? bestIdx;
+      double bestDist = double.infinity;
+      for (var i = 0; i < timeline.length; i++) {
+        final ev = timeline[i];
+        if (ev.segmentIndex != targetSeg) continue;
+        final d = (ev.nativeX - imgPos.dx).abs();
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    }
+
+    final hit = _screenToPage(localPos);
+    if (hit == null) return null;
+    final (pageIdx, imgPos, _) = hit;
+    int? bestIdx;
+    double bestScore = double.infinity;
+    for (var i = 0; i < timeline.length; i++) {
+      final ev = timeline[i];
+      if (ev.pageIndex != pageIdx) continue;
+      double evY;
+      if (ev.segmentIndex >= 0 && ev.segmentIndex < widget.segments.length) {
+        final seg = widget.segments[ev.segmentIndex];
+        evY = (seg.coreTopY + seg.coreBottomY) * 0.5;
+      } else if (ev.notes.isNotEmpty) {
+        evY = ev.notes.first.center.y;
+      } else {
+        evY = imgPos.dy;
+      }
+      final score = (ev.nativeX - imgPos.dx).abs() + (evY - imgPos.dy).abs() * 2.5;
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
   void _onScaleStart(ScaleStartDetails details) {
+    // 1. Check draggable Mic/MIDI playhead cursor handle first so dragging never cancels half-page split!
+    final downPos = _lastPointerDownLocalPos;
+    if (widget.mode == ReaderMode.view &&
+        details.pointerCount == 1 &&
+        widget.onManualScrollToEvent != null &&
+        ((downPos != null && _hitTestsCursorHandle(downPos)) ||
+            _hitTestsCursorHandle(details.localFocalPoint))) {
+      _stopAnimations();
+      _setInteractionActive(true);
+      _isDraggingCursor = true;
+      _pendingHalfPageFlick = false;
+      _wasPinching = false;
+      _lastDraggedEventIndex = widget.activeEventIndex;
+      _camera.setDraggingCursor(true);
+      final targetIdx = _findClosestEventAtScreenPos(details.localFocalPoint);
+      if (targetIdx != null && targetIdx != _lastDraggedEventIndex) {
+        _lastDraggedEventIndex = targetIdx;
+        widget.onManualScrollToEvent?.call(targetIdx);
+      }
+      return;
+    }
+
+    // 2. In Half-Page mode, keep the split intact during a 1-finger flick/swipe gesture.
+    if (widget.mode == ReaderMode.view &&
+        widget.halfPageTurnActive &&
+        widget.staveFocusMode &&
+        details.pointerCount == 1) {
+      _stopAnimations();
+      _setInteractionActive(true);
+      _isDraggingCursor = false;
+      _camera.setDraggingCursor(false);
+      _pendingHalfPageFlick = true;
+      _halfPageDragStartFocal = details.localFocalPoint;
+      _halfPageDragLastFocal = details.localFocalPoint;
+      _wasPinching = false;
+      return;
+    }
+
+    clearHalfPageSplit();
     _stopAnimations();
-    widget.onInteractionChanged(true);
+    _setInteractionActive(true);
+    _isDraggingCursor = false;
+    _pendingHalfPageFlick = false;
+    _camera.setDraggingCursor(false);
 
     // In Add Mode, 1-finger drag draws a new bounding box; 2 fingers pan/zoom!
     if (widget.mode == ReaderMode.add && details.pointerCount == 1) {
@@ -688,6 +1200,44 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (_isDraggingCursor) {
+      if (details.pointerCount >= 2) {
+        _isDraggingCursor = false;
+        _lastDraggedEventIndex = null;
+        _camera.setDraggingCursor(false);
+        clearHalfPageSplit();
+        _gestureStartZoom = _camera.zoom;
+        _wasPinching = true;
+        _pendingScrollSnap = false;
+        _gestureDocAnchorX = (_camera.panX + details.localFocalPoint.dx) / _camera.zoom;
+        _gestureDocAnchorY = (_camera.scrollY + details.localFocalPoint.dy) / _camera.zoom;
+        return;
+      }
+      final targetIdx = _findClosestEventAtScreenPos(details.localFocalPoint);
+      if (targetIdx != null && targetIdx != _lastDraggedEventIndex) {
+        _lastDraggedEventIndex = targetIdx;
+        widget.onManualScrollToEvent?.call(targetIdx);
+      }
+      return;
+    }
+
+    if (_pendingHalfPageFlick) {
+      if (details.pointerCount >= 2) {
+        _pendingHalfPageFlick = false;
+        _halfPageDragStartFocal = null;
+        _halfPageDragLastFocal = null;
+        clearHalfPageSplit();
+        _gestureStartZoom = _camera.zoom;
+        _wasPinching = true;
+        _pendingScrollSnap = false;
+        _gestureDocAnchorX = (_camera.panX + details.localFocalPoint.dx) / _camera.zoom;
+        _gestureDocAnchorY = (_camera.scrollY + details.localFocalPoint.dy) / _camera.zoom;
+        return;
+      }
+      _halfPageDragLastFocal = details.localFocalPoint;
+      return;
+    }
+
     // If a 2nd finger lands while drawing, cancel the box and switch to pinch-zoom seamlessly.
     if (_isDrawingBox && details.pointerCount >= 2) {
       _isDrawingBox = false;
@@ -725,6 +1275,33 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
+    if (_isDraggingCursor) {
+      _isDraggingCursor = false;
+      _lastDraggedEventIndex = null;
+      _camera.setDraggingCursor(false);
+      _setInteractionActive(false);
+      return;
+    }
+
+    if (_pendingHalfPageFlick) {
+      _pendingHalfPageFlick = false;
+      final start = _halfPageDragStartFocal;
+      final end = _halfPageDragLastFocal;
+      _halfPageDragStartFocal = null;
+      _halfPageDragLastFocal = null;
+      _setInteractionActive(false);
+      final vx = details.velocity.pixelsPerSecond.dx;
+      final vy = details.velocity.pixelsPerSecond.dy;
+      final dx = (start != null && end != null) ? (end.dx - start.dx) : 0.0;
+      final dy = (start != null && end != null) ? (end.dy - start.dy) : 0.0;
+      if (vy < -240 || dy < -48 || vx < -240 || dx < -60) {
+        widget.onStaveEdgeStep(1);
+      } else if (vy > 240 || dy > 48 || vx > 240 || dx > 60) {
+        widget.onStaveEdgeStep(-1);
+      }
+      return;
+    }
+
     if (_isDrawingBox) {
       _isDrawingBox = false;
       final pIdx = _camera.drawPageIndex;
@@ -732,7 +1309,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
       final e = _camera.drawEndImg;
       final finger = _camera.drawFingerScreen;
       _camera.clearDraw();
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       if (pIdx != null && s != null && e != null) {
         final rect = Rect.fromPoints(s, e);
         if (rect.width >= 4 && rect.height >= 4) {
@@ -748,7 +1325,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
     if (_wasPinching) {
       _wasPinching = false;
       _pendingScrollSnap = false;
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       return;
     }
     final vy = details.velocity.pixelsPerSecond.dy;
@@ -756,7 +1333,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
       // In Stave-Snap mode: no scroll inertia — snap immediately on finger lift.
       // A quick flick steps directly to the next/previous stave; a slow drag snaps to closest.
       _pendingScrollSnap = false;
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       if (vy < -280) {
         widget.onStaveEdgeStep(1);
       } else if (vy > 280) {
@@ -771,7 +1348,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
       final sim = FrictionSimulation(0.06, _camera.scrollY, -vy);
       _flingController.animateWith(sim);
     } else {
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       if (_pendingScrollSnap) {
         _pendingScrollSnap = false;
         widget.onScrollSettled();
@@ -821,6 +1398,7 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
         _ensureLayout(viewport);
 
         return Listener(
+          onPointerDown: (event) => _lastPointerDownLocalPos = event.localPosition,
           onPointerSignal: (event) {
             if (event is PointerScrollEvent) {
               _stopAnimations();
@@ -860,6 +1438,8 @@ class ContinuousSheetViewportState extends State<ContinuousSheetViewport>
                   activeEventIndex: widget.activeEventIndex,
                   showPlayedNoteBoxes: widget.showPlayedNoteBoxes,
                   showPlayheadCursor: widget.showPlayheadCursor,
+                  showCursorDetectedNotes: widget.showCursorDetectedNotes,
+                  detectedNotesLabel: widget.detectedNotesLabel,
                   matchedEventIndices: widget.matchedEventIndices,
                   skippedEventIndices: widget.skippedEventIndices,
                   imageForPage: widget.imageForPage,
@@ -893,6 +1473,8 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
   final int? activeEventIndex;
   final bool showPlayedNoteBoxes;
   final bool showPlayheadCursor;
+  final bool showCursorDetectedNotes;
+  final String detectedNotesLabel;
   final Set<int> matchedEventIndices;
   final Set<int> skippedEventIndices;
   final ui.Image? Function(int pageIndex) imageForPage;
@@ -916,7 +1498,31 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
   static final Paint _playheadHairlinePaint = Paint()
     ..color = const Color(0x8800E5FF)
     ..strokeWidth = 1.8;
+  static final Paint _playheadDraggingHairlinePaint = Paint()
+    ..color = const Color(0xE600E5FF)
+    ..strokeWidth = 2.4;
   static final Paint _playheadTickPaint = Paint()..color = const Color(0xD900E5FF);
+  static final Paint _handleGlowPaint = Paint()..color = const Color(0x3800E5FF);
+  static final Paint _handleFillPaint = Paint()..color = const Color(0xE6111722);
+  static final Paint _handleBorderPaint = Paint()
+    ..color = const Color(0xE600E5FF)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.8;
+  static final Paint _handleGripPaint = Paint()
+    ..color = const Color(0xE680F4FF)
+    ..strokeWidth = 1.4
+    ..strokeCap = StrokeCap.round;
+  static final Paint _detectedPillFillPaint = Paint()..color = const Color(0xD8111722);
+  static final Paint _detectedPillBorderPaint = Paint()
+    ..color = const Color(0xCC00E5FF)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.25;
+  static final Paint _halfTurnShadowPaint = Paint()
+    ..color = const Color(0x38000000)
+    ..strokeWidth = 3.5;
+  static final Paint _halfTurnDividerPaint = Paint()
+    ..color = const Color(0x9900E5FF)
+    ..strokeWidth = 1.6;
 
   _ContinuousSheetCanvasPainter({
     required this.camera,
@@ -934,40 +1540,76 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
     required this.activeEventIndex,
     required this.showPlayedNoteBoxes,
     required this.showPlayheadCursor,
+    required this.showCursorDetectedNotes,
+    required this.detectedNotesLabel,
     required this.matchedEventIndices,
     required this.skippedEventIndices,
     required this.imageForPage,
     required this.requestPage,
   }) : super(repaint: Listenable.merge([camera, imageVersion]));
 
-  /// Map a native page-image point to viewport screen coordinates.
-  Offset _pageToScreen(int i, Offset imgPt, Size viewport) {
-    final z = camera.zoom;
+  /// Map a native page-image point to viewport screen coordinates for a given camera transform.
+  Offset _pageToScreen(
+    int i,
+    Offset imgPt,
+    Size viewport, {
+    double? zoomOverride,
+    double? scrollYOverride,
+    double? panXOverride,
+  }) {
+    final z = zoomOverride ?? camera.zoom;
+    final sy0 = scrollYOverride ?? camera.scrollY;
+    final px0 = panXOverride ?? camera.panX;
     final scaledW = viewport.width * z;
     final norm = normCropRects[i];
     final nw = nativeWidths[i];
     final nh = nativeHeights[i];
     final fx = ((imgPt.dx / nw) - norm.left) / math.max(1e-6, norm.width);
     final fy = ((imgPt.dy / nh) - norm.top) / math.max(1e-6, norm.height);
-    final sx = fx * scaledW - camera.panX;
-    final sy = (baseTops[i] + fy * baseHeights[i]) * z - camera.scrollY;
+    final sx = fx * scaledW - px0;
+    final sy = (baseTops[i] + fy * baseHeights[i]) * z - sy0;
     return Offset(sx, sy);
   }
 
-  Rect _pageRectToScreen(int i, Rect r, Size viewport) {
-    final tl = _pageToScreen(i, r.topLeft, viewport);
-    final br = _pageToScreen(i, r.bottomRight, viewport);
+  Rect _pageRectToScreen(
+    int i,
+    Rect r,
+    Size viewport, {
+    double? zoomOverride,
+    double? scrollYOverride,
+    double? panXOverride,
+  }) {
+    final tl = _pageToScreen(
+      i,
+      r.topLeft,
+      viewport,
+      zoomOverride: zoomOverride,
+      scrollYOverride: scrollYOverride,
+      panXOverride: panXOverride,
+    );
+    final br = _pageToScreen(
+      i,
+      r.bottomRight,
+      viewport,
+      zoomOverride: zoomOverride,
+      scrollYOverride: scrollYOverride,
+      panXOverride: panXOverride,
+    );
     return Rect.fromPoints(tl, br);
   }
 
-  @override
-  void paint(Canvas canvas, Size size) {
+  /// Paint pages, note boxes, playhead cursor, and optional Edit/Add overlays at `(zoom, scrollY, panX)`.
+  /// Returns the screen top-anchor point of the active playhead cursor if drawn in this view.
+  Offset? _paintSheetView(
+    Canvas canvas,
+    Size size, {
+    required double zoom,
+    required double scrollY,
+    required double panX,
+    int? restrictActiveCursorSegment,
+    bool drawEditAndAddOverlays = true,
+  }) {
     final n = baseTops.length;
-    if (n == 0 || size.isEmpty) return;
-
-    final zoom = camera.zoom;
-    final scrollY = camera.scrollY;
-    final panX = camera.panX;
     final scaledWidth = size.width * zoom;
 
     final minDocY = scrollY / zoom;
@@ -981,6 +1623,9 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
         hi = mid;
       }
     }
+
+    Offset? activeCursorTopPt;
+    final showNotesBadge = showCursorDetectedNotes && detectedNotesLabel.isNotEmpty;
 
     for (var i = lo; i < n; i++) {
       final top = baseTops[i] * zoom - scrollY;
@@ -1010,11 +1655,23 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
           final isMatched = matchedEventIndices.contains(eIdx);
           final isSkipped = skippedEventIndices.contains(eIdx);
           if (!isCurrent && !isMatched && !isSkipped) continue;
+          if (isCurrent &&
+              restrictActiveCursorSegment != null &&
+              ev.segmentIndex != restrictActiveCursorSegment) {
+            continue;
+          }
           final paint = isCurrent
               ? _currentStrokePaint
               : (isMatched ? _playedStrokePaint : _skippedStrokePaint);
           for (final note in ev.notes) {
-            final sr = _pageRectToScreen(i, note.rect, size).inflate(2.0);
+            final sr = _pageRectToScreen(
+              i,
+              note.rect,
+              size,
+              zoomOverride: zoom,
+              scrollYOverride: scrollY,
+              panXOverride: panX,
+            ).inflate(2.0);
             canvas.drawRRect(
               RRect.fromRectAndRadius(sr, const Radius.circular(3.0)),
               paint,
@@ -1024,12 +1681,14 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
       }
 
       // Draw Mic Follow vertical playhead cursor on the active stave
-      if (showPlayheadCursor &&
+      if ((showPlayheadCursor || showNotesBadge) &&
           activeEventIndex != null &&
           activeEventIndex! >= 0 &&
           activeEventIndex! < timeline.length) {
         final ev = timeline[activeEventIndex!];
-        if (ev.pageIndex == i) {
+        final matchesSplitHalf =
+            restrictActiveCursorSegment == null || ev.segmentIndex == restrictActiveCursorSegment;
+        if (ev.pageIndex == i && matchesSplitHalf) {
           double staveTopY;
           double staveBotY;
           if (ev.segmentIndex >= 0 && ev.segmentIndex < segments.length) {
@@ -1044,23 +1703,63 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
             staveTopY = 0.0;
             staveBotY = nativeHeights[i];
           }
-          final topPt = _pageToScreen(i, Offset(ev.nativeX, staveTopY), size);
-          final botPt = _pageToScreen(i, Offset(ev.nativeX, staveBotY), size);
-          canvas.drawLine(topPt, botPt, _playheadHairlinePaint);
-          final topTri = Path()
-            ..moveTo(topPt.dx - 5.0, topPt.dy)
-            ..lineTo(topPt.dx + 5.0, topPt.dy)
-            ..lineTo(topPt.dx, topPt.dy + 6.5)
-            ..close();
-          final botTri = Path()
-            ..moveTo(botPt.dx - 5.0, botPt.dy)
-            ..lineTo(botPt.dx + 5.0, botPt.dy)
-            ..lineTo(botPt.dx, botPt.dy - 6.5)
-            ..close();
-          canvas.drawPath(topTri, _playheadTickPaint);
-          canvas.drawPath(botTri, _playheadTickPaint);
+          final topPt = _pageToScreen(
+            i,
+            Offset(ev.nativeX, staveTopY),
+            size,
+            zoomOverride: zoom,
+            scrollYOverride: scrollY,
+            panXOverride: panX,
+          );
+          final botPt = _pageToScreen(
+            i,
+            Offset(ev.nativeX, staveBotY),
+            size,
+            zoomOverride: zoom,
+            scrollYOverride: scrollY,
+            panXOverride: panX,
+          );
+          activeCursorTopPt = topPt;
+          if (showPlayheadCursor) {
+            final isDragging = camera.isDraggingCursor;
+            canvas.drawLine(
+              topPt,
+              botPt,
+              isDragging ? _playheadDraggingHairlinePaint : _playheadHairlinePaint,
+            );
+            final handleRadius = isDragging ? 11.0 : 8.5;
+            final handleCenterY = (topPt.dy - 4.0)
+                .clamp(handleRadius + 4.0, math.max(handleRadius + 4.0, size.height - handleRadius - 4.0))
+                .toDouble();
+            final handleCenter = Offset(topPt.dx, handleCenterY);
+            if (isDragging) {
+              canvas.drawCircle(handleCenter, handleRadius + 5.0, _handleGlowPaint);
+            }
+            canvas.drawCircle(handleCenter, handleRadius, _handleFillPaint);
+            canvas.drawCircle(handleCenter, handleRadius, _handleBorderPaint);
+            const gripDx = 2.4;
+            const gripHalfH = 3.6;
+            canvas.drawLine(
+              Offset(topPt.dx - gripDx, handleCenterY - gripHalfH),
+              Offset(topPt.dx - gripDx, handleCenterY + gripHalfH),
+              _handleGripPaint,
+            );
+            canvas.drawLine(
+              Offset(topPt.dx + gripDx, handleCenterY - gripHalfH),
+              Offset(topPt.dx + gripDx, handleCenterY + gripHalfH),
+              _handleGripPaint,
+            );
+            final botTri = Path()
+              ..moveTo(botPt.dx - 5.0, botPt.dy)
+              ..lineTo(botPt.dx + 5.0, botPt.dy)
+              ..lineTo(botPt.dx, botPt.dy - 6.5)
+              ..close();
+            canvas.drawPath(botTri, _playheadTickPaint);
+          }
         }
       }
+
+      if (!drawEditAndAddOverlays) continue;
 
       // Draw Edit Mode selection highlight & center crosshair
       if (selectedPageIndex == i && selectedFeature != null) {
@@ -1110,6 +1809,96 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
             ..strokeWidth = 2.2,
         );
       }
+    }
+
+    return activeCursorTopPt;
+  }
+
+  void _paintDetectedNotesBadge(Canvas canvas, Size size, Offset topPt) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: detectedNotesLabel,
+        style: const TextStyle(
+          color: Color(0xFF80F4FF),
+          fontSize: 12.0,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.3,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    const padH = 8.0;
+    const padV = 3.5;
+    final pillW = tp.width + padH * 2;
+    final pillH = tp.height + padV * 2;
+    final pillLeft = (topPt.dx - pillW / 2)
+        .clamp(8.0, math.max(8.0, size.width - pillW - 8.0))
+        .toDouble();
+    final preferredTop = topPt.dy - pillH - (showPlayheadCursor ? 18.0 : 6.0);
+    final pillTop = (preferredTop < 8.0 ? topPt.dy + (showPlayheadCursor ? 14.0 : 10.0) : preferredTop)
+        .clamp(8.0, math.max(8.0, size.height - pillH - 8.0))
+        .toDouble();
+    final pillRect = Rect.fromLTWH(pillLeft, pillTop, pillW, pillH);
+    final pillRRect = RRect.fromRectAndRadius(pillRect, const Radius.circular(10));
+    canvas.drawRRect(pillRRect, _detectedPillFillPaint);
+    canvas.drawRRect(pillRRect, _detectedPillBorderPaint);
+    tp.paint(canvas, Offset(pillLeft + padH, pillTop + padV));
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final n = baseTops.length;
+    if (n == 0 || size.isEmpty) return;
+
+    Offset? activeCursorTopPt;
+    if (camera.isHalfPageSplit) {
+      final midX = size.width * 0.5;
+      // Left half: turned ahead to the next stave
+      canvas.save();
+      canvas.clipRect(Rect.fromLTWH(0.0, 0.0, midX, size.height));
+      final leftCursorPt = _paintSheetView(
+        canvas,
+        size,
+        zoom: 1.0,
+        scrollY: camera.leftScrollY!,
+        panX: 0.0,
+        restrictActiveCursorSegment: camera.leftHalfSegmentIndex,
+        drawEditAndAddOverlays: false,
+      );
+      canvas.restore();
+
+      // Right half: holding the current stave until cursor approaches the middle
+      canvas.save();
+      canvas.clipRect(Rect.fromLTWH(midX, 0.0, size.width - midX, size.height));
+      final rightCursorPt = _paintSheetView(
+        canvas,
+        size,
+        zoom: 1.0,
+        scrollY: camera.rightScrollY!,
+        panX: 0.0,
+        restrictActiveCursorSegment: camera.rightHalfSegmentIndex,
+        drawEditAndAddOverlays: false,
+      );
+      canvas.restore();
+
+      // Crisp, lightweight center split seam so the half-page turn boundary is immediately clear
+      canvas.drawLine(Offset(midX, 0.0), Offset(midX, size.height), _halfTurnShadowPaint);
+      canvas.drawLine(Offset(midX, 0.0), Offset(midX, size.height), _halfTurnDividerPaint);
+
+      activeCursorTopPt = leftCursorPt ?? rightCursorPt;
+    } else {
+      activeCursorTopPt = _paintSheetView(
+        canvas,
+        size,
+        zoom: camera.zoom,
+        scrollY: camera.scrollY,
+        panX: camera.panX,
+      );
+    }
+
+    if (activeCursorTopPt != null && showCursorDetectedNotes && detectedNotesLabel.isNotEmpty) {
+      _paintDetectedNotesBadge(canvas, size, activeCursorTopPt);
     }
 
     // Draw 3x finger-offset circular magnifier loupe while dragging in Add Mode
@@ -1241,6 +2030,8 @@ class _ContinuousSheetCanvasPainter extends CustomPainter {
         oldDelegate.activeEventIndex != activeEventIndex ||
         oldDelegate.showPlayedNoteBoxes != showPlayedNoteBoxes ||
         oldDelegate.showPlayheadCursor != showPlayheadCursor ||
+        oldDelegate.showCursorDetectedNotes != showCursorDetectedNotes ||
+        oldDelegate.detectedNotesLabel != detectedNotesLabel ||
         oldDelegate.matchedEventIndices != matchedEventIndices ||
         oldDelegate.skippedEventIndices != skippedEventIndices ||
         oldDelegate.segments != segments ||

@@ -10,11 +10,17 @@ import 'settings_service.dart';
 /// Bundled public-domain starter `.cmusic` scores installed on first launch so new users
 /// can explore colored notes, Horizontal Scroll, and live score tracking immediately.
 class StarterScoresService {
-  static const String _kSeededKey = 'starter_scores_seeded_v1';
+  static const String _kSeededKey = 'starter_scores_seeded_v2';
 
   static const List<String> starterAssetPaths = [
-    'assets/starter_scores/Bach - Two-Part Invention No. 1 in C major, BWV 772.cmusic',
-    'assets/starter_scores/Bach - Two-Part Invention No. 8 in F major, BWV 779.cmusic',
+    'assets/starter_scores/Bach Minuet in G major, BWV Anh. 114.cmusic',
+    'assets/starter_scores/Bach Well-Tempered Clavier Book 1 No. 1 in C major, BWV 846.cmusic',
+    'assets/starter_scores/Beethoven Für Elise, WoO 59.cmusic',
+    'assets/starter_scores/Beethoven Piano Sonata No. 14 Mov 1.cmusic',
+    'assets/starter_scores/Brahms 6 Piano Pieces, Op. 118 No. 2 in A major (Intermezzo).cmusic',
+    'assets/starter_scores/Chopin Nocturne No. 2 in E-flat major, Op. 9 No. 2.cmusic',
+    'assets/starter_scores/Chopin Preludes, Op. 28 No. 4 in E minor.cmusic',
+    'assets/starter_scores/Mozart Piano Sonata No. 16, K. 545 Mov 1.cmusic',
   ];
 
   /// Copy all bundled starter `.cmusic` files into [targetDir] if not already present.

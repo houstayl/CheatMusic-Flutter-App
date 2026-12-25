@@ -14,12 +14,19 @@ class _StripCamera extends ChangeNotifier {
   double zoom = 1.0;
   double scrollX = 0.0;
   double panY = 0.0;
+  bool isDraggingCursor = false;
 
   void update({required double zoom, required double scrollX, required double panY}) {
     if (this.zoom == zoom && this.scrollX == scrollX && this.panY == panY) return;
     this.zoom = zoom;
     this.scrollX = scrollX;
     this.panY = panY;
+    notifyListeners();
+  }
+
+  void setDraggingCursor(bool dragging) {
+    if (isDraggingCursor == dragging) return;
+    isDraggingCursor = dragging;
     notifyListeners();
   }
 }
@@ -34,6 +41,8 @@ class HorizontalStaveStripViewport extends StatefulWidget {
   final StripPosition? playheadPosition;
   final bool showPlayedNoteBoxes;
   final bool showPlayheadCursor;
+  final bool showCursorDetectedNotes;
+  final String detectedNotesLabel;
   final Set<int> matchedEventIndices;
   final Set<int> skippedEventIndices;
   final PracticeSection? activeSection;
@@ -58,6 +67,8 @@ class HorizontalStaveStripViewport extends StatefulWidget {
     this.playheadPosition,
     this.showPlayedNoteBoxes = false,
     this.showPlayheadCursor = true,
+    this.showCursorDetectedNotes = false,
+    this.detectedNotesLabel = '',
     this.matchedEventIndices = const {},
     this.skippedEventIndices = const {},
     this.activeSection,
@@ -95,6 +106,10 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   bool _draggedForward = false;
   bool _flingMovingForward = false;
   bool _wasPinching = false;
+  bool _interactionActive = false;
+  bool _isDraggingCursor = false;
+  int? _lastDraggedEventIndex;
+  Offset? _lastPointerDownLocalPos;
   Offset? _doubleTapPos;
 
   Size _layoutViewport = Size.zero;
@@ -109,6 +124,12 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   late final AnimationController _flingController;
   AnimationController? _scrollAnimController;
 
+  void _setInteractionActive(bool active) {
+    if (_interactionActive == active) return;
+    _interactionActive = active;
+    widget.onInteractionChanged(active);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -116,7 +137,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       ..addListener(_onFlingTick)
       ..addStatusListener((status) {
         if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
-          widget.onInteractionChanged(false);
+          _setInteractionActive(false);
           _syncManualEventReport();
         }
       });
@@ -132,6 +153,10 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
 
   @override
   void dispose() {
+    if (_interactionActive) {
+      _interactionActive = false;
+      widget.onInteractionChanged(false);
+    }
     _flingController.dispose();
     _scrollAnimController?.dispose();
     _camera.dispose();
@@ -139,7 +164,13 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   }
 
   void _stopAnimations() {
-    if (_flingController.isAnimating) _flingController.stop();
+    final wasFlinging = _flingController.isAnimating;
+    if (wasFlinging) {
+      _flingController.stop();
+      // AnimationController.stop() does not fire completed/dismissed status listeners,
+      // so explicitly release the interaction lock to prevent color baking from stalling.
+      _setInteractionActive(false);
+    }
     if (_scrollAnimController?.isAnimating == true) _scrollAnimController!.stop();
   }
 
@@ -395,19 +426,17 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     _updateVisibleSegmentReport();
   }
 
-  /// Find the [ScoreBeatEvent] closest to the current playhead position on screen.
-  int findClosestEventAtPlayhead() {
+  /// Find the [ScoreBeatEvent] closest to document X coordinate [docX].
+  int _findClosestEventAtDocX(double docX) {
     final timeline = widget.timeline;
-    if (timeline.isEmpty || _segLefts.isEmpty || _layoutViewport.isEmpty) return 0;
-    final probeDocX =
-        (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
+    if (timeline.isEmpty || _segLefts.isEmpty) return 0;
     int bestIdx = 0;
     double bestDist = double.infinity;
     for (var i = 0; i < timeline.length; i++) {
       final ev = timeline[i];
       if (ev.segmentIndex < 0 || ev.segmentIndex >= _segLefts.length) continue;
       final evDocX = _segLefts[ev.segmentIndex] + ev.segmentFracX * _segWidths[ev.segmentIndex];
-      final d = (evDocX - probeDocX).abs();
+      final d = (evDocX - docX).abs();
       if (d < bestDist) {
         bestDist = d;
         bestIdx = i;
@@ -416,11 +445,52 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     return bestIdx;
   }
 
+  /// Find the [ScoreBeatEvent] closest to the current playhead position on screen.
+  int findClosestEventAtPlayhead() {
+    if (widget.timeline.isEmpty || _segLefts.isEmpty || _layoutViewport.isEmpty) return 0;
+    final probeDocX =
+        (_camera.scrollX + _layoutViewport.width * _playheadViewportFrac) / _camera.zoom;
+    return _findClosestEventAtDocX(probeDocX);
+  }
+
+  /// Return `(screenX, topY, bottomY)` of the active draggable Mic/MIDI playhead cursor, or `null`.
+  (double, double, double)? _activeCursorScreenBounds() {
+    if (widget.isPickingPoint ||
+        !widget.showPlayheadCursor ||
+        widget.playheadPosition != null ||
+        widget.activeEventIndex == null ||
+        widget.timeline.isEmpty ||
+        _segLefts.isEmpty ||
+        _layoutViewport.isEmpty) {
+      return null;
+    }
+    final evIdx = widget.activeEventIndex!;
+    if (evIdx < 0 || evIdx >= widget.timeline.length) return null;
+    final ev = widget.timeline[evIdx];
+    final segIdx = ev.segmentIndex;
+    if (segIdx < 0 || segIdx >= _segLefts.length) return null;
+    final z = _camera.zoom;
+    final evScreenX = (_segLefts[segIdx] + ev.segmentFracX * _segWidths[segIdx]) * z - _camera.scrollX;
+    if (evScreenX < -32.0 || evScreenX > _layoutViewport.width + 32.0) return null;
+    final top = _segTops[segIdx] * z - _camera.panY;
+    final bottom = top + _segHeights[segIdx] * z;
+    return (evScreenX, top, bottom);
+  }
+
+  bool _hitTestsCursorHandle(Offset localPos) {
+    final bounds = _activeCursorScreenBounds();
+    if (bounds == null) return false;
+    final (evX, top, bottom) = bounds;
+    return (localPos.dx - evX).abs() <= 28.0 &&
+        localPos.dy >= top - 28.0 &&
+        localPos.dy <= bottom + 28.0;
+  }
+
   void _wrapToSectionStart() {
     final sec = widget.activeSection;
     if (sec == null) return;
     _stopAnimations();
-    widget.onInteractionChanged(false);
+    _setInteractionActive(false);
     scrollToPosition(sec.start, animate: true);
     widget.onSectionLoopWrapped?.call();
   }
@@ -468,7 +538,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     if ((_flingController.value <= 0 && nextX == 0) ||
         (_flingController.value >= maxX && nextX == maxX)) {
       _flingController.stop();
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       _syncManualEventReport();
     }
   }
@@ -500,7 +570,27 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
 
   void _onScaleStart(ScaleStartDetails details) {
     _stopAnimations();
-    widget.onInteractionChanged(true);
+    _setInteractionActive(true);
+
+    final downPos = _lastPointerDownLocalPos;
+    if (details.pointerCount == 1 &&
+        ((downPos != null && _hitTestsCursorHandle(downPos)) ||
+            _hitTestsCursorHandle(details.localFocalPoint))) {
+      _isDraggingCursor = true;
+      _wasPinching = false;
+      _lastDraggedEventIndex = widget.activeEventIndex;
+      _camera.setDraggingCursor(true);
+      final docX = (_camera.scrollX + details.localFocalPoint.dx) / _camera.zoom;
+      final bestIdx = _findClosestEventAtDocX(docX);
+      if (bestIdx != _lastDraggedEventIndex) {
+        _lastDraggedEventIndex = bestIdx;
+        widget.onManualScrollToEvent(bestIdx);
+      }
+      return;
+    }
+
+    _isDraggingCursor = false;
+    _camera.setDraggingCursor(false);
     _gestureStartZoom = _camera.zoom;
     _gestureStartScrollX = _camera.scrollX;
     _draggedForward = false;
@@ -510,6 +600,27 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (_isDraggingCursor) {
+      if (details.pointerCount >= 2) {
+        _isDraggingCursor = false;
+        _lastDraggedEventIndex = null;
+        _camera.setDraggingCursor(false);
+        _gestureStartZoom = _camera.zoom;
+        _gestureStartScrollX = _camera.scrollX;
+        _wasPinching = true;
+        _gestureDocAnchorX = (_camera.scrollX + details.localFocalPoint.dx) / _camera.zoom;
+        _gestureDocAnchorY = (_camera.panY + details.localFocalPoint.dy) / _camera.zoom;
+        return;
+      }
+      final docX = (_camera.scrollX + details.localFocalPoint.dx) / _camera.zoom;
+      final bestIdx = _findClosestEventAtDocX(docX);
+      if (bestIdx != _lastDraggedEventIndex) {
+        _lastDraggedEventIndex = bestIdx;
+        widget.onManualScrollToEvent(bestIdx);
+      }
+      return;
+    }
+
     if (details.pointerCount >= 2) {
       _wasPinching = true;
     }
@@ -542,9 +653,16 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
+    if (_isDraggingCursor) {
+      _isDraggingCursor = false;
+      _lastDraggedEventIndex = null;
+      _camera.setDraggingCursor(false);
+      _setInteractionActive(false);
+      return;
+    }
     if (_wasPinching) {
       _wasPinching = false;
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       _syncManualEventReport();
       return;
     }
@@ -558,7 +676,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
         return;
       }
       if (_camera.scrollX < loopBounds.$1 - 1.5 && vx >= -80) {
-        widget.onInteractionChanged(false);
+        _setInteractionActive(false);
         scrollToPosition(widget.activeSection!.start, animate: true);
         return;
       }
@@ -569,7 +687,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       final sim = FrictionSimulation(0.06, _camera.scrollX, -vx);
       _flingController.animateWith(sim);
     } else {
-      widget.onInteractionChanged(false);
+      _setInteractionActive(false);
       _syncManualEventReport();
     }
   }
@@ -607,6 +725,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
         _ensureLayout(viewport);
 
         return Listener(
+          onPointerDown: (event) => _lastPointerDownLocalPos = event.localPosition,
           onPointerSignal: (event) {
             if (event is PointerScrollEvent) {
               _stopAnimations();
@@ -647,6 +766,8 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
                   playheadPosition: widget.playheadPosition,
                   showPlayedNoteBoxes: widget.showPlayedNoteBoxes,
                   showPlayheadCursor: widget.showPlayheadCursor,
+                  showCursorDetectedNotes: widget.showCursorDetectedNotes,
+                  detectedNotesLabel: widget.detectedNotesLabel,
                   matchedEventIndices: widget.matchedEventIndices,
                   skippedEventIndices: widget.skippedEventIndices,
                   activeSection: widget.activeSection,
@@ -676,6 +797,8 @@ class _HorizontalStaveStripPainter extends CustomPainter {
   final StripPosition? playheadPosition;
   final bool showPlayedNoteBoxes;
   final bool showPlayheadCursor;
+  final bool showCursorDetectedNotes;
+  final String detectedNotesLabel;
   final Set<int> matchedEventIndices;
   final Set<int> skippedEventIndices;
   final PracticeSection? activeSection;
@@ -708,11 +831,29 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     ..style = PaintingStyle.stroke
     ..strokeWidth = 1.8;
 
-  // Subtle, unobtrusive current-position indicator (thin hairline + tiny edge ticks).
+  // Subtle, unobtrusive current-position indicator (thin hairline + draggable top handle + edge tick).
   static final Paint _playheadHairlinePaint = Paint()
-    ..color = const Color(0x4A00E5FF)
+    ..color = const Color(0x5500E5FF)
+    ..strokeWidth = 1.4;
+  static final Paint _playheadDraggingHairlinePaint = Paint()
+    ..color = const Color(0xCC00E5FF)
+    ..strokeWidth = 2.2;
+  static final Paint _playheadTickPaint = Paint()..color = const Color(0xB300E5FF);
+  static final Paint _handleGlowPaint = Paint()..color = const Color(0x3800E5FF);
+  static final Paint _handleFillPaint = Paint()..color = const Color(0xE6111722);
+  static final Paint _handleBorderPaint = Paint()
+    ..color = const Color(0xE600E5FF)
+    ..style = PaintingStyle.stroke
+    ..strokeWidth = 1.8;
+  static final Paint _handleGripPaint = Paint()
+    ..color = const Color(0xE680F4FF)
+    ..strokeWidth = 1.4
+    ..strokeCap = StrokeCap.round;
+  static final Paint _detectedPillFillPaint = Paint()..color = const Color(0xD8111722);
+  static final Paint _detectedPillBorderPaint = Paint()
+    ..color = const Color(0xCC00E5FF)
+    ..style = PaintingStyle.stroke
     ..strokeWidth = 1.25;
-  static final Paint _playheadTickPaint = Paint()..color = const Color(0xA600E5FF);
 
   // Practice section dim mask & start/end brackets.
   static final Paint _sectionDimPaint = Paint()..color = const Color(0x52000000);
@@ -734,6 +875,8 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     required this.playheadPosition,
     required this.showPlayedNoteBoxes,
     required this.showPlayheadCursor,
+    required this.showCursorDetectedNotes,
+    required this.detectedNotesLabel,
     required this.matchedEventIndices,
     required this.skippedEventIndices,
     required this.activeSection,
@@ -913,8 +1056,10 @@ class _HorizontalStaveStripPainter extends CustomPainter {
       }
     }
 
-    // Draw minimal, unobtrusive current-position hairline + tiny top/bottom edge ticks.
-    if (showPlayheadCursor) {
+    // Draw minimal, unobtrusive current-position hairline + tiny top/bottom edge ticks
+    // and optional live detected-notes badge attached to the cursor.
+    final showNotesBadge = showCursorDetectedNotes && detectedNotesLabel.isNotEmpty;
+    if (showPlayheadCursor || showNotesBadge) {
       int? playheadSegIdx;
       double? playheadFracX;
       final pos = playheadPosition;
@@ -938,23 +1083,84 @@ class _HorizontalStaveStripPainter extends CustomPainter {
         if (evScreenX >= -12 && evScreenX <= size.width + 12) {
           final top = segTops[playheadSegIdx] * zoom - panY;
           final bottom = top + segHeights[playheadSegIdx] * zoom;
-          canvas.drawLine(
-            Offset(evScreenX, top),
-            Offset(evScreenX, bottom),
-            _playheadHairlinePaint,
-          );
-          final topTick = Path()
-            ..moveTo(evScreenX - 4, top)
-            ..lineTo(evScreenX + 4, top)
-            ..lineTo(evScreenX, top + 6)
-            ..close();
-          final botTick = Path()
-            ..moveTo(evScreenX - 4, bottom)
-            ..lineTo(evScreenX + 4, bottom)
-            ..lineTo(evScreenX, bottom - 6)
-            ..close();
-          canvas.drawPath(topTick, _playheadTickPaint);
-          canvas.drawPath(botTick, _playheadTickPaint);
+          final canDragHandle = playheadPosition == null && activeEventIndex != null;
+          final isDragging = canDragHandle && camera.isDraggingCursor;
+          final handleCenterY =
+              (top + 11.0).clamp(14.0, math.max(14.0, size.height - 14.0)).toDouble();
+          if (showPlayheadCursor) {
+            canvas.drawLine(
+              Offset(evScreenX, top),
+              Offset(evScreenX, bottom),
+              isDragging ? _playheadDraggingHairlinePaint : _playheadHairlinePaint,
+            );
+            if (canDragHandle) {
+              final handleRadius = isDragging ? 11.0 : 8.5;
+              final center = Offset(evScreenX, handleCenterY);
+              if (isDragging) {
+                canvas.drawCircle(center, handleRadius + 5.0, _handleGlowPaint);
+              }
+              canvas.drawCircle(center, handleRadius, _handleFillPaint);
+              canvas.drawCircle(center, handleRadius, _handleBorderPaint);
+              const gripDx = 2.4;
+              const gripHalfH = 3.6;
+              canvas.drawLine(
+                Offset(evScreenX - gripDx, handleCenterY - gripHalfH),
+                Offset(evScreenX - gripDx, handleCenterY + gripHalfH),
+                _handleGripPaint,
+              );
+              canvas.drawLine(
+                Offset(evScreenX + gripDx, handleCenterY - gripHalfH),
+                Offset(evScreenX + gripDx, handleCenterY + gripHalfH),
+                _handleGripPaint,
+              );
+            } else {
+              final topTick = Path()
+                ..moveTo(evScreenX - 4, top)
+                ..lineTo(evScreenX + 4, top)
+                ..lineTo(evScreenX, top + 6)
+                ..close();
+              canvas.drawPath(topTick, _playheadTickPaint);
+            }
+            final botTick = Path()
+              ..moveTo(evScreenX - 4, bottom)
+              ..lineTo(evScreenX + 4, bottom)
+              ..lineTo(evScreenX, bottom - 6)
+              ..close();
+            canvas.drawPath(botTick, _playheadTickPaint);
+          }
+          if (showNotesBadge) {
+            final tp = TextPainter(
+              text: TextSpan(
+                text: detectedNotesLabel,
+                style: const TextStyle(
+                  color: Color(0xFF80F4FF),
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.3,
+                ),
+              ),
+              textDirection: TextDirection.ltr,
+              maxLines: 1,
+            )..layout();
+            const padH = 8.0;
+            const padV = 4.0;
+            final pillW = tp.width + padH * 2;
+            final pillH = tp.height + padV * 2;
+            final pillLeft = (evScreenX - pillW / 2)
+                .clamp(8.0, math.max(8.0, size.width - pillW - 8.0))
+                .toDouble();
+            final preferredTop = (showPlayheadCursor && canDragHandle)
+                ? handleCenterY + 14.0
+                : top + 10.0;
+            final pillTop = preferredTop
+                .clamp(8.0, math.max(8.0, size.height - pillH - 8.0))
+                .toDouble();
+            final pillRect = Rect.fromLTWH(pillLeft, pillTop, pillW, pillH);
+            final pillRRect = RRect.fromRectAndRadius(pillRect, const Radius.circular(10));
+            canvas.drawRRect(pillRRect, _detectedPillFillPaint);
+            canvas.drawRRect(pillRRect, _detectedPillBorderPaint);
+            tp.paint(canvas, Offset(pillLeft + padH, pillTop + padV));
+          }
         }
       }
     }
@@ -967,6 +1173,8 @@ class _HorizontalStaveStripPainter extends CustomPainter {
         oldDelegate.playheadPosition != playheadPosition ||
         oldDelegate.showPlayedNoteBoxes != showPlayedNoteBoxes ||
         oldDelegate.showPlayheadCursor != showPlayheadCursor ||
+        oldDelegate.showCursorDetectedNotes != showCursorDetectedNotes ||
+        oldDelegate.detectedNotesLabel != detectedNotesLabel ||
         oldDelegate.matchedEventIndices.length != matchedEventIndices.length ||
         oldDelegate.skippedEventIndices.length != skippedEventIndices.length ||
         oldDelegate.activeSection != activeSection ||

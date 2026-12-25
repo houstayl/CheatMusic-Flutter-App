@@ -363,31 +363,84 @@ class _LibraryScreenState extends State<LibraryScreen> {
             SliverAppBar(
               floating: true,
               snap: true,
-              title: const Text('CheatMusic', style: TextStyle(fontWeight: FontWeight.w700)),
+              title: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Image.asset(
+                    'assets/images/cheatmusic_app_icon.png',
+                    width: 26,
+                    height: 26,
+                    filterQuality: FilterQuality.medium,
+                    errorBuilder: (_, _, _) => const SizedBox.shrink(),
+                  ),
+                  const SizedBox(width: 8),
+                  const Flexible(
+                    child: Text(
+                      'CheatMusic',
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
               actions: [
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Composers Store',
-                  icon: const Icon(Icons.storefront_outlined),
-                  onPressed: _openComposersStore,
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Open Single File',
-                  icon: const Icon(Icons.file_open_outlined),
-                  onPressed: _openSingleFile,
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Library Folders',
-                  icon: const Icon(Icons.folder_outlined),
-                  onPressed: _manageFolders,
-                ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Patreon & Custom Conversion',
-                  icon: const Icon(Icons.favorite_outline_rounded),
-                  onPressed: () => ExternalLinkService.showLinksSheet(context),
+                PopupMenuButton<String>(
+                  tooltip: 'More Options',
+                  icon: const Icon(Icons.more_vert_rounded),
+                  onSelected: (value) {
+                    switch (value) {
+                      case 'store':
+                        _openComposersStore();
+                      case 'open_file':
+                        _openSingleFile();
+                      case 'folders':
+                        _manageFolders();
+                      case 'community':
+                        ExternalLinkService.showLinksSheet(context);
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem<String>(
+                      value: 'store',
+                      child: Row(
+                        children: [
+                          Icon(Icons.storefront_outlined, size: 20),
+                          SizedBox(width: 12),
+                          Expanded(child: Text('Composers Store')),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem<String>(
+                      value: 'open_file',
+                      child: Row(
+                        children: [
+                          Icon(Icons.file_open_outlined, size: 20),
+                          SizedBox(width: 12),
+                          Expanded(child: Text('Open Single File')),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem<String>(
+                      value: 'folders',
+                      child: Row(
+                        children: [
+                          Icon(Icons.folder_outlined, size: 20),
+                          SizedBox(width: 12),
+                          Expanded(child: Text('Library Folders')),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem<String>(
+                      value: 'community',
+                      child: Row(
+                        children: [
+                          Icon(Icons.favorite_outline_rounded, size: 20),
+                          SizedBox(width: 12),
+                          Expanded(child: Text('CheatMusic Community')),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
                 const SizedBox(width: 4),
               ],
@@ -603,17 +656,26 @@ class _LibraryScreenState extends State<LibraryScreen> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 72,
-                height: 72,
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.primaryContainer.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Icon(
-                  Icons.library_music_rounded,
-                  size: 38,
-                  color: theme.colorScheme.primary,
+              ClipRRect(
+                borderRadius: BorderRadius.circular(18),
+                child: Image.asset(
+                  'assets/images/cheatmusic_app_icon.png',
+                  width: 72,
+                  height: 72,
+                  filterQuality: FilterQuality.medium,
+                  errorBuilder: (_, _, _) => Container(
+                    width: 72,
+                    height: 72,
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.primaryContainer.withValues(alpha: 0.4),
+                      borderRadius: BorderRadius.circular(18),
+                    ),
+                    child: Icon(
+                      Icons.library_music_rounded,
+                      size: 38,
+                      color: theme.colorScheme.primary,
+                    ),
+                  ),
                 ),
               ),
               const SizedBox(height: 20),

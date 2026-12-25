@@ -32,6 +32,7 @@ import 'package:cheatmusic_reader/widgets/edit_inspector.dart';
 import 'package:cheatmusic_reader/widgets/horizontal_stave_strip_viewport.dart';
 import 'package:cheatmusic_reader/widgets/mic_follow_diagnostic_sheet.dart';
 import 'package:cheatmusic_reader/widgets/reader_overlay_bars.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -383,8 +384,12 @@ void main() {
       );
       await pumpUntilFound(tester, folderFinder);
 
-      // No preview images rendered in file browser
-      expect(find.byType(Image), findsNothing);
+      // No preview images rendered on file/folder tiles; only the app logo appears in SliverAppBar
+      expect(find.descendant(of: find.byType(Card), matching: find.byType(Image)), findsNothing);
+      expect(
+        find.descendant(of: find.byType(SliverAppBar), matching: find.byType(Image)),
+        findsOneWidget,
+      );
 
       // Folder breadcrumb text has no ellipsis truncation
       final dirText = tester.widget<Text>(find.text(tempDir.path));
@@ -407,8 +412,11 @@ void main() {
         prevY = y;
       }
 
-      // Open Library Folders bottom sheet and verify zero overflow & no ellipsis
-      await tester.tap(find.byTooltip('Library Folders'));
+      // Open Library Folders via the 3-dots More Options menu and verify zero overflow & no ellipsis
+      expect(find.byTooltip('Library Folders'), findsNothing);
+      await tester.tap(find.byTooltip('More Options'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Library Folders'));
       await tester.pumpAndSettle();
       final sheetSubtitle = tester.widget<Text>(find.text(tempDir.path).last);
       expect(sheetSubtitle.maxLines, isNull);
@@ -1030,28 +1038,40 @@ void main() {
       expect(find.byTooltip('Sync Audio File & Export Video'), findsNothing);
       expect(find.byTooltip('Voice Control ("next" / "back")'), findsNothing);
 
-      // Toggle Horizontal Scroll mode on -> bottom bar starts collapsed and uncluttered
+      // Auto-Fit is removed from bottom bar
+      expect(find.text('Auto-Fit'), findsNothing);
+
+      // Toggle Horizontal Scroll mode on -> controls show directly without collapsible Tools drawer
       await tester.tap(find.text('Horizontal Scroll'));
       await tester.pumpAndSettle();
 
       expect(find.text('Stave 1/2 • P1'), findsOneWidget);
-      expect(find.text('Tools'), findsOneWidget);
-      expect(find.text('Mic Follow'), findsNothing);
-
-      // Expand Horizontal Scroll tools drawer and verify all controls with zero overflow on 320px
-      await tester.tap(find.text('Tools'));
-      await tester.pumpAndSettle();
-
-      expect(find.text('Hide Tools'), findsOneWidget);
+      expect(find.text('Tools'), findsNothing);
+      expect(find.text('Hide Tools'), findsNothing);
       expect(find.text('Loop'), findsOneWidget);
       expect(find.text('Mic Follow'), findsOneWidget);
+      expect(find.text('MIDI'), findsNothing);
+      expect(find.text('Record'), findsNothing);
+      expect(find.text('Audio'), findsNothing);
+      expect(find.text('Video'), findsNothing);
+      // Boxes, Cursor, and Cursor Notes are hidden until Mic Follow is active
+      expect(find.text('Boxes'), findsNothing);
+      expect(find.text('Cursor'), findsNothing);
+      expect(find.text('Cursor Notes'), findsNothing);
+      expect(find.text('Pad 35%'), findsOneWidget);
+
+      // Open top-right More Options dropdown and verify MIDI, Record, Import Audio, Export Video with Audio were moved there
+      expect(find.byTooltip('More Options'), findsOneWidget);
+      await tester.tap(find.byTooltip('More Options'));
+      await tester.pumpAndSettle();
       expect(find.text('MIDI'), findsOneWidget);
       expect(find.text('Record'), findsOneWidget);
-      expect(find.text('Audio'), findsOneWidget);
-      expect(find.text('Video'), findsOneWidget);
-      expect(find.text('Boxes'), findsOneWidget);
-      expect(find.text('Cursor'), findsOneWidget);
-      expect(find.text('Pad 35%'), findsOneWidget);
+      expect(find.text('Import Audio'), findsOneWidget);
+      expect(find.text('Export Video with Audio'), findsOneWidget);
+
+      // Dismiss popup menu cleanly
+      Navigator.of(tester.element(find.text('MIDI'))).pop();
+      await tester.pumpAndSettle();
 
       // Open Practice Sections sheet and verify presets + zero overflow on 320px screen
       await tester.tap(find.text('Loop'));
@@ -1070,13 +1090,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Stave Top & Bottom Padding'), findsOneWidget);
 
-      // Dismiss sheet and collapse tools drawer cleanly
+      // Dismiss sheet cleanly
       Navigator.of(tester.element(find.text('Stave Top & Bottom Padding'))).pop();
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Hide Tools'));
-      await tester.pumpAndSettle();
-      expect(find.text('Tools'), findsOneWidget);
-      expect(find.text('Mic Follow'), findsNothing);
     } finally {
       await tester.runAsync(() => tempDir.delete(recursive: true));
     }
@@ -1255,6 +1271,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    final storeFinder = find.text('Composers Store');
     final websiteFinder = find.text('Convert your sheet music using free and open source software');
     final patreonFinder = find.text(
       'Subscribe to my Patreon for lower rates on converting your sheet music',
@@ -1262,6 +1279,7 @@ void main() {
     final customFinder = find.text('Request a Custom Conversion');
     final trainerFinder = find.text('Try the Sight Reading Trainer');
 
+    expect(storeFinder, findsOneWidget);
     expect(websiteFinder, findsOneWidget);
     expect(patreonFinder, findsOneWidget);
     expect(customFinder, findsOneWidget);
@@ -1431,7 +1449,7 @@ void main() {
     expect(midIdx, lessThan(3.0));
   });
 
-  testWidgets('DisplaySettingsSheet shows Limit Stuck Recovery to Screen checkbox in Horizontal Scroll',
+  testWidgets('DisplaySettingsSheet shows Limit Stuck Recovery to Screen toggle in Horizontal Scroll',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final settings = AppSettings();
@@ -1454,14 +1472,31 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Horizontal Scroll'), findsOneWidget);
-    expect(find.text('Limit Stuck Recovery to Screen'), findsOneWidget);
+    final limitFinder = find.text('Limit Stuck Recovery to Screen');
+    expect(limitFinder, findsOneWidget);
+    expect(
+      find.ancestor(of: limitFinder, matching: find.byType(SwitchListTile)),
+      findsOneWidget,
+    );
+    expect(
+      find.ancestor(of: limitFinder, matching: find.byType(CheckboxListTile)),
+      findsNothing,
+    );
     expect(settings.limitRecoveryToScreen, isTrue);
 
-    await tester.ensureVisible(find.text('Limit Stuck Recovery to Screen'));
+    await tester.ensureVisible(limitFinder);
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Limit Stuck Recovery to Screen'));
+    await tester.tap(limitFinder);
     await tester.pumpAndSettle();
     expect(settings.limitRecoveryToScreen, isFalse);
+
+    await tester.ensureVisible(find.text('Show Detected Notes on Cursor'));
+    await tester.pumpAndSettle();
+    expect(find.text('Show Detected Notes on Cursor'), findsOneWidget);
+    expect(settings.showCursorDetectedNotes, isFalse);
+    await tester.tap(find.text('Show Detected Notes on Cursor'));
+    await tester.pumpAndSettle();
+    expect(settings.showCursorDetectedNotes, isTrue);
   });
 
   test('AudioScoreAligner tracks steady-tempo notes via live note follower with even bar durations', () {
@@ -1623,33 +1658,50 @@ void main() {
     expect(find.byIcon(Icons.palette_outlined), findsNothing);
     expect(find.byTooltip('Color Schemes'), findsNothing);
 
-    // Navigate via the app bar Store action button on narrow 320px screen
-    final storeAction = find.byTooltip('Composers Store');
-    expect(storeAction, findsOneWidget);
-    await tester.tap(storeAction);
+    // Navigate via the app bar 3-dots More Options menu on narrow 320px screen
+    expect(find.byTooltip('Composers Store'), findsNothing);
+    expect(find.byTooltip('More Options'), findsOneWidget);
+    await tester.tap(find.byTooltip('More Options'));
+    await tester.pumpAndSettle();
+    expect(find.text('Composers Store'), findsWidgets);
+    expect(find.text('Open Single File'), findsWidgets);
+    expect(find.text('Library Folders'), findsOneWidget);
+    expect(find.text('CheatMusic Community'), findsWidgets);
+    await tester.tap(find.text('Composers Store').last);
     await tester.pumpAndSettle();
 
     expect(find.byType(ComposersStoreScreen), findsOneWidget);
     expect(find.text('Composers Store'), findsOneWidget);
     expect(find.text('36 Composer Collections'), findsOneWidget);
 
-    // Search narrows down to Bach and card does not show an era tag
+    // Verify era grouping/filter chips are removed from Composers Store
+    expect(find.widgetWithText(ChoiceChip, 'Baroque'), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, 'Classical'), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, 'Romantic'), findsNothing);
+    expect(find.widgetWithText(ChoiceChip, 'Modern'), findsNothing);
+
+    // Search narrows down to Bach cleanly
     await tester.enterText(find.byType(TextField), 'Bach');
     await tester.pumpAndSettle();
     expect(find.text('Johann Sebastian Bach'), findsOneWidget);
     expect(find.text('Frédéric Chopin'), findsNothing);
-    expect(
-      find.descendant(of: find.byType(Card), matching: find.text('Baroque')),
-      findsNothing,
-    );
 
-    // Clear search and test era chip filtering
+    // Clear search restores full ungrouped list
     await tester.tap(find.byIcon(Icons.clear_rounded));
     await tester.pumpAndSettle();
-    await tester.tap(find.widgetWithText(ChoiceChip, 'Baroque'));
-    await tester.pumpAndSettle();
     expect(find.text('Johann Sebastian Bach'), findsOneWidget);
-    expect(find.text('Claude Debussy'), findsNothing);
+
+    // Go back to LibraryScreen and verify CheatMusic Community drawer opens from 3-dots menu and links to Composers Store
+    Navigator.of(tester.element(find.byType(ComposersStoreScreen))).pop();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('More Options'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('CheatMusic Community').last);
+    await tester.pumpAndSettle();
+    expect(find.text('CheatMusic Community'), findsWidgets);
+    await tester.tap(find.text('Composers Store').last);
+    await tester.pumpAndSettle();
+    expect(find.byType(ComposersStoreScreen), findsOneWidget);
   });
 
   test('AudioSyncService supports increasing and formatting playback speed', () async {
@@ -1901,7 +1953,7 @@ void main() {
 
   test('Bundled starter .cmusic scores install cleanly and open with valid pages and notes',
       () async {
-    expect(StarterScoresService.starterAssetPaths.length, greaterThanOrEqualTo(2));
+    expect(StarterScoresService.starterAssetPaths.length, 8);
     for (final assetPath in StarterScoresService.starterAssetPaths) {
       final f = File(assetPath);
       expect(await f.exists(), isTrue, reason: 'Missing bundled starter asset: $assetPath');
@@ -2065,7 +2117,7 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     const bachPath =
-        'assets/starter_scores/Bach - Two-Part Invention No. 1 in C major, BWV 772.cmusic';
+        'assets/starter_scores/Bach Minuet in G major, BWV Anh. 114.cmusic';
     expect(File(bachPath).existsSync(), isTrue);
 
     await tester.pumpWidget(
@@ -2135,7 +2187,7 @@ void main() {
     await settings.setContinuousScroll(true);
 
     const bachPath =
-        'assets/starter_scores/Bach - Two-Part Invention No. 1 in C major, BWV 772.cmusic';
+        'assets/starter_scores/Bach Minuet in G major, BWV Anh. 114.cmusic';
 
     // Portrait: Mic Follow chip should NOT clutter vertical scroll bar
     tester.view.physicalSize = const Size(400, 820);
@@ -2566,4 +2618,785 @@ void main() {
       expect(visFollower.currentIndex, greaterThanOrEqualTo(30));
     }
   });
+
+  testWidgets(
+      'SightReadRecordBar and AudioSyncOverlayBar render transparent overlays when recording or playing without overflow',
+      (tester) async {
+    tester.view.physicalSize = const Size(320, 568);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    bool showCursorNotes = false;
+    bool recHidden = false;
+    bool audioHidden = false;
+    final audioSvc = _FakeAudioSyncService(isPlayingNow: true);
+    addTearDown(audioSvc.dispose);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: StatefulBuilder(
+          builder: (ctx, setState) => Scaffold(
+            body: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (!recHidden)
+                  SightReadRecordBar(
+                    recordingDurationMs: 42000,
+                    flaggedErrorCount: 1,
+                    showBoxes: true,
+                    showCursor: true,
+                    showCursorNotes: showCursorNotes,
+                    onStopAndSave: () {},
+                    onFlagError: () {},
+                    onHide: () => setState(() => recHidden = true),
+                    onToggleBoxes: (_) {},
+                    onToggleCursor: (_) {},
+                    onToggleCursorNotes: (v) => setState(() => showCursorNotes = v),
+                  ),
+                if (!audioHidden)
+                  AudioSyncOverlayBar(
+                    service: audioSvc,
+                    showBoxes: false,
+                    showCursor: true,
+                    onToggleBoxes: (_) {},
+                    onToggleCursor: (_) {},
+                    onTogglePlayPause: () =>
+                        setState(() => audioSvc.isPlayingNow = !audioSvc.isPlayingNow),
+                    onSeek: (_) {},
+                    onSelectSpeed: (_) {},
+                    onExportVideo: () {},
+                    onPickAudio: () {},
+                    onHide: () => setState(() => audioHidden = true),
+                    onClose: () {},
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Verify SightReadRecordBar outer container is transparent and Notes toggle works
+    final recOuter = tester.widget<Container>(
+      find.descendant(of: find.byType(SightReadRecordBar), matching: find.byType(Container)).first,
+    );
+    expect((recOuter.decoration as BoxDecoration).color, Colors.transparent);
+    expect(find.text('Notes'), findsOneWidget);
+    await tester.ensureVisible(find.text('Notes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Notes'));
+    await tester.pumpAndSettle();
+    expect(showCursorNotes, isTrue);
+
+    // Verify AudioSyncOverlayBar outer container is transparent while playing & video label updated
+    final audioOuterPlaying = tester.widget<Container>(
+      find.descendant(of: find.byType(AudioSyncOverlayBar), matching: find.byType(Container)).first,
+    );
+    expect((audioOuterPlaying.decoration as BoxDecoration).color, Colors.transparent);
+    expect(find.text('Export Video with Audio'), findsOneWidget);
+
+    // Pause audio -> outer container transitions to semi-transparent backdrop
+    await tester.tap(find.byTooltip('Pause Audio'));
+    await tester.pumpAndSettle();
+    final audioOuterPaused = tester.widget<Container>(
+      find.descendant(of: find.byType(AudioSyncOverlayBar), matching: find.byType(Container)).first,
+    );
+    expect((audioOuterPaused.decoration as BoxDecoration).color, isNot(Colors.transparent));
+
+    // Verify Hide Bottom Bar button hides both SightReadRecordBar and AudioSyncOverlayBar
+    expect(find.byTooltip('Hide Bottom Bar'), findsNWidgets(2));
+    await tester.ensureVisible(find.byTooltip('Hide Bottom Bar').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Hide Bottom Bar').first);
+    await tester.pumpAndSettle();
+    expect(recHidden, isTrue);
+    await tester.tap(find.byTooltip('Hide Bottom Bar').first);
+    await tester.pumpAndSettle();
+    expect(audioHidden, isTrue);
+  });
+
+  test('StaveStripFraming keeps consecutive melody notes separate while grouping chords and seconds',
+      () {
+    CmusicStaffLine staffLine(double y) => CmusicStaffLine(
+          topleft: CmusicPoint(80, y - 1),
+          bottomright: CmusicPoint(920, y + 1),
+          center: CmusicPoint(500, y),
+        );
+    CmusicNote noteAt(double cx, double cy, String letter, {double w = 18.0, double h = 14.0}) {
+      return CmusicNote(
+        topleft: CmusicPoint(cx - w / 2, cy - h / 2),
+        bottomright: CmusicPoint(cx + w / 2, cy + h / 2),
+        center: CmusicPoint(cx, cy),
+        letter: letter,
+        accidental: '',
+      );
+    }
+
+    final doc = CmusicDocument(
+      formatVersion: 1,
+      fileName: 'ClusterTest',
+      numPages: 1,
+      imageWidths: [1000],
+      imageHeights: [600],
+      letterColorsBgr: {},
+      typeColorsBgr: {},
+      interpretTrebleAsAlto: false,
+      interpretBassAsTenor: false,
+      sourcePath: '',
+      pages: [
+        CmusicPage(
+          index: 0,
+          imageEntry: 'images/page0.png',
+          bwImageEntry: 'bw/page0.png',
+          width: 1000,
+          height: 600,
+          staffLines: [
+            for (var k = 0; k < 5; k++) staffLine(200.0 + k * 12.0),
+          ],
+          trebleClefs: [
+            CmusicFeature(
+              topleft: CmusicPoint(90, 195),
+              bottomright: CmusicPoint(120, 255),
+              center: CmusicPoint(105, 225),
+              type: 'treble_clef',
+            ),
+          ],
+          notes: [
+            // Event 0: simultaneous chord (dx = 4 px)
+            noteAt(200, 260, 'c'),
+            noteAt(204, 248, 'e'),
+            // Events 1, 2, 3: consecutive fast melody notes (dx = 26 px) — must NOT merge!
+            noteAt(230, 236, 'g'),
+            noteAt(256, 230, 'a'),
+            noteAt(282, 224, 'b'),
+            // Event 4: adjacent harmonic 2nd (dx = 12 px, dy = 6 px) — MUST cluster together!
+            noteAt(340, 218, 'c'),
+            noteAt(352, 212, 'd'),
+          ],
+        ),
+      ],
+    );
+    final segs = StaveStripFraming.extractAll(doc, verticalPaddingFraction: 0.35);
+    final timeline = StaveStripFraming.buildScoreTimeline(doc, segs);
+
+    expect(timeline.length, 5);
+    expect(timeline[0].notes.length, 2);
+    expect(timeline[1].notes.length, 1);
+    expect(timeline[2].notes.length, 1);
+    expect(timeline[3].notes.length, 1);
+    expect(timeline[4].notes.length, 2);
+  });
+
+  test('MidiNoteDetector detects newly struck treble melody over loud sustained bass and sets currentActiveLabel',
+      () {
+    final detector = MidiNoteDetector();
+    const sr = MidiNoteDetector.sampleRate;
+    final fBass = MidiNoteDetector.midiToHz(55); // G3
+    final fTreble = MidiNoteDetector.midiToHz(79); // G5
+    var sampleIdx = 0;
+
+    List<double> synthFrame({required bool includeTreble}) {
+      return List<double>.generate(1024, (_) {
+        final t = (sampleIdx++) / sr;
+        double s = 0.24 * math.sin(2 * math.pi * fBass * t) +
+            0.12 * math.sin(2 * math.pi * fBass * 2 * t) +
+            0.06 * math.sin(2 * math.pi * fBass * 3 * t);
+        if (includeTreble) {
+          s += 0.045 * math.sin(2 * math.pi * fTreble * t) +
+              0.020 * math.sin(2 * math.pi * fTreble * 2 * t);
+        }
+        return s;
+      });
+    }
+
+    // Sustain loud G3 for 10 frames so G3 settles into sustained background
+    for (var i = 0; i < 10; i++) {
+      detector.pushSamples(synthFrame(includeTreble: false));
+    }
+    // Strike soft G5 (18.75% of G3 amplitude) while G3 continues ringing
+    bool detectedG5 = false;
+    for (var i = 0; i < 6; i++) {
+      final ev = detector.pushSamples(synthFrame(includeTreble: true));
+      if (ev != null && ev.newMidiNotes.contains(79)) {
+        detectedG5 = true;
+      }
+    }
+    expect(detectedG5, isTrue);
+    expect(detector.currentActiveLabel, contains('G5'));
+  });
+
+  test('HalfPageTurnState turns left half near stave end and right half approaching stave middle', () {
+    // 3 staves (0, 1, 2)
+    var state = const HalfPageTurnState.single(0);
+    expect(state.isSplit, isFalse);
+
+    // Playing across stave 0 (left and middle) stays unsplit on stave 0
+    state = state.advance(eventStaveIndex: 0, fracX: 0.15, totalStaves: 3);
+    expect(state, const HalfPageTurnState.single(0));
+    state = state.advance(eventStaveIndex: 0, fracX: 0.55, totalStaves: 3);
+    expect(state, const HalfPageTurnState.single(0));
+
+    // Approaching end of stave 0 -> LEFT half turns to stave 1, RIGHT half stays on stave 0
+    state = state.advance(eventStaveIndex: 0, fracX: 0.75, totalStaves: 3);
+    expect(state, const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0));
+    expect(state.isSplit, isTrue);
+
+    // Finishing end of stave 0 stays split (L=1, R=0)
+    state = state.advance(eventStaveIndex: 0, fracX: 0.90, totalStaves: 3);
+    expect(state, const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0));
+
+    // Entering start of stave 1 (left half) keeps split (L=1, R=0)
+    state = state.advance(eventStaveIndex: 1, fracX: 0.12, totalStaves: 3);
+    expect(state, const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0));
+    state = state.advance(eventStaveIndex: 1, fracX: 0.28, totalStaves: 3);
+    expect(state, const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0));
+
+    // Approaching middle of stave 1 -> RIGHT half turns to stave 1 (unsplit on stave 1)
+    state = state.advance(eventStaveIndex: 1, fracX: 0.38, totalStaves: 3);
+    expect(state, const HalfPageTurnState.single(1));
+    expect(state.isSplit, isFalse);
+
+    // Approaching end of stave 1 -> LEFT half turns to stave 2
+    state = state.advance(eventStaveIndex: 1, fracX: 0.78, totalStaves: 3);
+    expect(state, const HalfPageTurnState(leftStaveIndex: 2, rightStaveIndex: 1));
+
+    // Approaching middle of stave 2 -> RIGHT half turns to stave 2
+    state = state.advance(eventStaveIndex: 2, fracX: 0.42, totalStaves: 3);
+    expect(state, const HalfPageTurnState.single(2));
+
+    // Near end of the last stave (2 of 3) must NOT advance past the end
+    state = state.advance(eventStaveIndex: 2, fracX: 0.92, totalStaves: 3, remainingEventsOnStave: 0);
+    expect(state, const HalfPageTurnState.single(2));
+
+    // Backtracking to the left half of stave 0 while split (L=1, R=0) cleanly unsplits back to 0
+    const split01 = HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0);
+    expect(
+      split01.advance(eventStaveIndex: 0, fracX: 0.20, totalStaves: 3),
+      const HalfPageTurnState.single(0),
+    );
+  });
+
+  testWidgets(
+      'Half-Page Turn requires Mic Follow, auto-enables Stave-Snap, and Page Flip toggle replaces Vertical Scroll',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+
+    const path =
+        'assets/starter_scores/Bach Minuet in G major, BWV Anh. 114.cmusic';
+
+    tester.view.physicalSize = const Size(400, 700);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    // 1. When Mic Follow is OFF, Half-Page Turn is hidden; Page Flip toggle replaces Vertical Scroll
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: DisplaySettingsSheet(
+            settings: settings,
+            showReaderControls: true,
+            isMicFollowActive: false,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Half-Page Turn (Landscape)'), findsNothing);
+    expect(find.text('Vertical Scroll'), findsNothing);
+    expect(find.text('Page Flip'), findsOneWidget);
+    expect(settings.continuousScroll, isTrue);
+
+    // Turning Page Flip ON switches continuousScroll to false; turning it OFF restores vertical scroll
+    await tester.ensureVisible(find.text('Page Flip'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Page Flip'));
+    await tester.pumpAndSettle();
+    expect(settings.continuousScroll, isFalse);
+    await tester.tap(find.text('Page Flip'));
+    await tester.pumpAndSettle();
+    expect(settings.continuousScroll, isTrue);
+
+    // 2. When Mic Follow is ON, Half-Page Turn appears and enabling it auto-turns on Stave-Snap
+    expect(settings.staveFocusMode, isFalse);
+    expect(settings.halfPageTurn, isFalse);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: DisplaySettingsSheet(
+            settings: settings,
+            showReaderControls: true,
+            isMicFollowActive: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Half-Page Turn (Landscape)'), findsOneWidget);
+    await tester.ensureVisible(find.text('Half-Page Turn (Landscape)'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Half-Page Turn (Landscape)'));
+    await tester.pumpAndSettle();
+    expect(settings.halfPageTurn, isTrue);
+    expect(settings.staveFocusMode, isTrue);
+
+    // Turning off Stave-Snap must also turn off Half-Page Turn (locked together)
+    await settings.setStaveFocusMode(false);
+    expect(settings.staveFocusMode, isFalse);
+    expect(settings.halfPageTurn, isFalse);
+    await settings.setHalfPageTurn(true);
+    expect(settings.halfPageTurn, isTrue);
+    expect(settings.staveFocusMode, isTrue);
+
+    // 3. Open CmusicReaderScreen in Landscape with Mic Follow OFF -> Half-Page & Auto-Fit chips are hidden
+    tester.view.physicalSize = const Size(920, 480);
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: CmusicReaderScreen(filePath: path, settings: settings),
+      ),
+    );
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+      if (find.byType(ContinuousSheetViewport).evaluate().isNotEmpty) break;
+    }
+    expect(find.byType(ContinuousSheetViewport), findsOneWidget);
+    expect(find.text('Half-Page'), findsNothing);
+    expect(find.text('Auto-Fit'), findsNothing);
+
+    final vertState = tester.state<ContinuousSheetViewportState>(
+      find.byType(ContinuousSheetViewport),
+    );
+    final tl = vertState.widget.timeline;
+    expect(tl.length, greaterThanOrEqualTo(2));
+    // Start unsplit on stave 0, then feed an event near end of stave 0 -> left half turns to stave 1
+    vertState.applyHalfPageForEvent(tl.first, animate: false, resetToSingle: true);
+    expect(vertState.halfPageTurnState, const HalfPageTurnState.single(0));
+
+    final endOfStave0 = ScoreBeatEvent(
+      index: 0,
+      segmentIndex: 0,
+      pageIndex: 0,
+      segmentFracX: 0.80,
+      nativeX: 600,
+      midiNotes: const {60},
+      pitchClasses: const {0},
+      chromaTemplate: Float64List(12),
+    );
+    vertState.applyHalfPageForEvent(endOfStave0, animate: false);
+    await tester.pump();
+    expect(
+      vertState.halfPageTurnState,
+      const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0),
+    );
+    // Visible event bounds must include events across both split staves
+    final splitBounds = vertState.getVisibleEventBounds();
+    expect(splitBounds, isNotNull);
+
+    // Approaching middle of stave 1 turns right half to stave 1 (unsplit)
+    final midStave1 = ScoreBeatEvent(
+      index: tl.length - 1,
+      segmentIndex: 1,
+      pageIndex: 0,
+      segmentFracX: 0.42,
+      nativeX: 320,
+      midiNotes: const {64},
+      pitchClasses: const {4},
+      chromaTemplate: Float64List(12),
+    );
+    vertState.applyHalfPageForEvent(midStave1, animate: false);
+    await tester.pump();
+    expect(vertState.halfPageTurnState, const HalfPageTurnState.single(1));
+  });
+
+  test('HalfPageTurnState.step cycles forward and backward as exact inverses', () {
+    var s = const HalfPageTurnState.single(0);
+    s = s.step(1, totalStaves: 3);
+    expect(s, const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0));
+    s = s.step(1, totalStaves: 3);
+    expect(s, const HalfPageTurnState.single(1));
+    s = s.step(1, totalStaves: 3);
+    expect(s, const HalfPageTurnState(leftStaveIndex: 2, rightStaveIndex: 1));
+    s = s.step(1, totalStaves: 3);
+    expect(s, const HalfPageTurnState.single(2));
+    // Clamped at end
+    expect(s.step(1, totalStaves: 3), const HalfPageTurnState.single(2));
+
+    // Exact inverse stepping backward
+    s = s.step(-1, totalStaves: 3);
+    expect(s, const HalfPageTurnState(leftStaveIndex: 2, rightStaveIndex: 1));
+    s = s.step(-1, totalStaves: 3);
+    expect(s, const HalfPageTurnState.single(1));
+    s = s.step(-1, totalStaves: 3);
+    expect(s, const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0));
+    s = s.step(-1, totalStaves: 3);
+    expect(s, const HalfPageTurnState.single(0));
+    // Clamped at start
+    expect(s.step(-1, totalStaves: 3), const HalfPageTurnState.single(0));
+  });
+
+  testWidgets('Manual Half-Page turns work via edge taps, flicks, and keyboard/pedal keys',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+    await settings.setHalfPageTurn(true);
+
+    const path = 'assets/starter_scores/Bach Minuet in G major, BWV Anh. 114.cmusic';
+
+    tester.view.physicalSize = const Size(920, 480);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: CmusicReaderScreen(filePath: path, settings: settings),
+      ),
+    );
+    for (var i = 0; i < 40; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+      if (find.byType(ContinuousSheetViewport).evaluate().isNotEmpty) break;
+    }
+    await tester.pumpAndSettle();
+
+    final vertState = tester.state<ContinuousSheetViewportState>(
+      find.byType(ContinuousSheetViewport),
+    );
+
+    // 1. Right-edge tap (>84% width) turns left half to stave 1 -> (1, 0)
+    await tester.tapAt(const Offset(860, 240));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    expect(
+      vertState.halfPageTurnState,
+      const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0),
+    );
+
+    // 2. Second right-edge tap turns right half to stave 1 -> (1, 1)
+    await tester.tapAt(const Offset(860, 240));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    expect(vertState.halfPageTurnState, const HalfPageTurnState.single(1));
+
+    // 3. Left-edge tap (<16% width) steps back -> (1, 0)
+    await tester.tapAt(const Offset(40, 240));
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pumpAndSettle();
+    expect(
+      vertState.halfPageTurnState,
+      const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0),
+    );
+
+    // 4. Upward flick advances half-page -> (1, 1)
+    await tester.flingFrom(const Offset(460, 320), const Offset(0, -140), 600);
+    await tester.pumpAndSettle();
+    expect(vertState.halfPageTurnState, const HalfPageTurnState.single(1));
+
+    // 5. Downward flick steps back -> (1, 0)
+    await tester.flingFrom(const Offset(460, 160), const Offset(0, 140), 600);
+    await tester.pumpAndSettle();
+    expect(
+      vertState.halfPageTurnState,
+      const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0),
+    );
+
+    // 6. Bluetooth pedal / keyboard keys (PageDown / ArrowRight -> +1, PageUp / ArrowUp -> -1)
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.pageDown);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.pageDown);
+    await tester.pumpAndSettle();
+    expect(vertState.halfPageTurnState, const HalfPageTurnState.single(1));
+
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.arrowUp);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    expect(
+      vertState.halfPageTurnState,
+      const HalfPageTurnState(leftStaveIndex: 1, rightStaveIndex: 0),
+    );
+  });
+
+  testWidgets('Dragging cursor handle scrubs playhead in Horizontal and Vertical viewports',
+      (tester) async {
+    final seg = StaveStripSegment(
+      globalIndex: 0,
+      pageIndex: 0,
+      rowIndex: 0,
+      rowsOnPage: 1,
+      leftX: 0,
+      rightX: 1000,
+      coreTopY: 100,
+      coreBottomY: 300,
+      cropTopY: 80,
+      cropBottomY: 320,
+      pageWidth: 1000,
+      pageHeight: 1400,
+    );
+    final timeline = List<ScoreBeatEvent>.generate(
+      5,
+      (i) => ScoreBeatEvent(
+        index: i,
+        segmentIndex: 0,
+        pageIndex: 0,
+        segmentFracX: 0.1 + i * 0.2,
+        nativeX: 100.0 + i * 200.0,
+        midiNotes: {60 + i},
+        pitchClasses: {(i) % 12},
+        chromaTemplate: Float64List(12),
+      ),
+    );
+
+    // 1. HorizontalStaveStripViewport cursor drag
+    int hActive = 0;
+    final hSynced = <int>[];
+    final imgVer = ValueNotifier<int>(0);
+    addTearDown(imgVer.dispose);
+
+    tester.view.physicalSize = const Size(800, 300);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, setState) => HorizontalStaveStripViewport(
+            segments: [seg],
+            timeline: timeline,
+            activeEventIndex: hActive,
+            showPlayheadCursor: true,
+            imageVersion: imgVer,
+            imageForPage: (_) => null,
+            requestPage: (_) {},
+            onCenterTap: () {},
+            onInteractionChanged: (_) {},
+            onPositionChanged: (_, _) {},
+            onManualScrollToEvent: (idx) {
+              hSynced.add(idx);
+              setState(() => hActive = idx);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Segment width = 1000 * (300/240) = 1250; event 0 at fracX=0.1 -> screenX = 125.0.
+    // Drag cursor handle from x=125 to x=625 (fracX=0.5 -> event 2).
+    final gestureH = await tester.startGesture(const Offset(125, 24));
+    await tester.pump();
+    await gestureH.moveTo(const Offset(625, 24));
+    await tester.pump();
+    await gestureH.up();
+    await tester.pump(const Duration(milliseconds: 60));
+
+    expect(hSynced, isNotEmpty);
+    expect(hActive, 2);
+
+    // 2. ContinuousSheetViewport cursor drag
+    int vActive = 0;
+    final vSynced = <int>[];
+    final doc = CmusicDocument(
+      formatVersion: 1,
+      fileName: 'Test',
+      sourcePath: '',
+      numPages: 1,
+      imageWidths: const [1000],
+      imageHeights: const [1400],
+      interpretTrebleAsAlto: false,
+      interpretBassAsTenor: false,
+      letterColorsBgr: const {},
+      typeColorsBgr: const {},
+      pages: [
+        CmusicPage(
+          index: 0,
+          imageEntry: 'images/page_0.png',
+          bwImageEntry: 'bw/page_0.png',
+          width: 1000,
+          height: 1400,
+          notes: const [],
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: StatefulBuilder(
+          builder: (context, setState) => ContinuousSheetViewport(
+            document: doc,
+            mode: ReaderMode.view,
+            autoCenter: false,
+            staveFocusMode: false,
+            activeFocusArea: null,
+            selectedPageIndex: null,
+            selectedFeature: null,
+            segments: [seg],
+            timeline: timeline,
+            activeEventIndex: vActive,
+            showPlayheadCursor: true,
+            imageVersion: imgVer,
+            imageForPage: (_) => null,
+            requestPage: (_) {},
+            onCenterTap: () {},
+            onStaveEdgeStep: (_) {},
+            onScrollSettled: () {},
+            onEditTap: (_, _, _, _) {},
+            onAddBoxDrawn: (_, _, _) {},
+            onInteractionChanged: (_) {},
+            onPageChanged: (_) {},
+            onManualScrollToEvent: (idx) {
+              vSynced.add(idx);
+              setState(() => vActive = idx);
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Page width 1000 maps to viewport width 800 -> event 0 nativeX=100 -> screenX=80,
+    // stave topY=100 -> screenY=80. Drag right to x=560 (nativeX=700 -> event 3).
+    final gestureV = await tester.startGesture(const Offset(80, 80));
+    await tester.pump();
+    await gestureV.moveTo(const Offset(560, 80));
+    await tester.pump();
+    await gestureV.up();
+    await tester.pump(const Duration(milliseconds: 60));
+
+    expect(vSynced, isNotEmpty);
+    expect(vActive, 3);
+  });
+
+  testWidgets(
+      'HorizontalStaveStripViewport releases interaction lock when scrollToEvent interrupts a fling',
+      (tester) async {
+    final segments = [
+      StaveStripSegment(
+        globalIndex: 0,
+        pageIndex: 0,
+        rowIndex: 0,
+        rowsOnPage: 1,
+        leftX: 0,
+        rightX: 1000,
+        coreTopY: 100,
+        coreBottomY: 300,
+        cropTopY: 80,
+        cropBottomY: 320,
+        pageWidth: 1000,
+        pageHeight: 1400,
+      ),
+      StaveStripSegment(
+        globalIndex: 1,
+        pageIndex: 1,
+        rowIndex: 0,
+        rowsOnPage: 1,
+        leftX: 0,
+        rightX: 1000,
+        coreTopY: 100,
+        coreBottomY: 300,
+        cropTopY: 80,
+        cropBottomY: 320,
+        pageWidth: 1000,
+        pageHeight: 1400,
+      ),
+    ];
+    final timeline = [
+      ScoreBeatEvent(
+        index: 0,
+        segmentIndex: 0,
+        pageIndex: 0,
+        segmentFracX: 0.85,
+        nativeX: 850,
+        midiNotes: const {60},
+        pitchClasses: const {0},
+        chromaTemplate: Float64List(12),
+      ),
+      ScoreBeatEvent(
+        index: 1,
+        segmentIndex: 1,
+        pageIndex: 1,
+        segmentFracX: 0.10,
+        nativeX: 100,
+        midiNotes: const {62},
+        pitchClasses: const {2},
+        chromaTemplate: Float64List(12),
+      ),
+    ];
+
+    final imgVer = ValueNotifier<int>(0);
+    addTearDown(imgVer.dispose);
+    bool interactionActive = false;
+    final key = GlobalKey<HorizontalStaveStripViewportState>();
+
+    tester.view.physicalSize = const Size(800, 300);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: HorizontalStaveStripViewport(
+          key: key,
+          segments: segments,
+          timeline: timeline,
+          activeEventIndex: 0,
+          imageVersion: imgVer,
+          imageForPage: (_) => null,
+          requestPage: (_) {},
+          onCenterTap: () {},
+          onInteractionChanged: (active) => interactionActive = active,
+          onPositionChanged: (_, _) {},
+          onManualScrollToEvent: (_) {},
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Start a fast horizontal fling (leaves _flingController animating with interactionActive=true).
+    await tester.fling(find.byType(HorizontalStaveStripViewport), const Offset(-200, 0), 1200);
+    await tester.pump(const Duration(milliseconds: 30));
+    expect(interactionActive, isTrue);
+
+    // Interrupt the fling via Mic Follow auto-scroll moving onto page 1:
+    // interactionActive MUST become false immediately so GPU color baking for page 1 is never stalled!
+    key.currentState!.scrollToEvent(timeline[1], animate: true);
+    expect(interactionActive, isFalse);
+
+    await tester.pumpAndSettle();
+    expect(interactionActive, isFalse);
+  });
+}
+
+class _FakeAudioSyncService extends AudioSyncService {
+  bool isPlayingNow;
+
+  _FakeAudioSyncService({required this.isPlayingNow})
+      : super(onScrollFrame: (_, _) {});
+
+  @override
+  AudioSyncState get state => isPlayingNow ? AudioSyncState.playing : AudioSyncState.paused;
+
+  @override
+  bool get isPlaying => isPlayingNow;
+
+  @override
+  String get audioName => 'Bach Minuet in G.mp3';
+
+  @override
+  int get durationMs => 120000;
+
+  @override
+  int get positionMs => 30000;
 }

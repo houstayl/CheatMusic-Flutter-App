@@ -503,16 +503,39 @@ class StaveStripFraming {
       segNotes.sort((a, b) => a.$1.center.x.compareTo(b.$1.center.x));
       widths.sort();
       final medianNoteW = widths.isNotEmpty ? widths[widths.length ~/ 2] : 16.0;
-      final chordClusterX = math.max(18.0, medianNoteW * 1.45);
+      final tightGapX = math.max(9.0, medianNoteW * 0.72);
+      final maxSpanX = math.max(13.0, medianNoteW * 0.95);
+      final secondOffsetX = math.max(14.0, medianNoteW * 1.05);
+      final secondMaxDy = math.max(8.0, medianNoteW * 0.65);
 
-      // Group vertically aligned notes into simultaneous chords/beats.
+      // Group vertically aligned notes into simultaneous chords/beats without merging
+      // consecutive 8th/16th melody notes or letting pickups swallow half of a chord.
       var clusterStart = 0;
       while (clusterStart < segNotes.length) {
         var clusterEnd = clusterStart + 1;
         final anchorX = segNotes[clusterStart].$1.center.x;
-        while (clusterEnd < segNotes.length &&
-            (segNotes[clusterEnd].$1.center.x - anchorX) <= chordClusterX) {
-          clusterEnd++;
+        while (clusterEnd < segNotes.length) {
+          final cand = segNotes[clusterEnd].$1;
+          final prev = segNotes[clusterEnd - 1].$1;
+          final dxPrev = cand.center.x - prev.center.x;
+          final dxStart = cand.center.x - anchorX;
+          final alignedChord = dxPrev <= tightGapX && dxStart <= maxSpanX;
+          var adjacentSecond = false;
+          if (!alignedChord && dxPrev <= secondOffsetX && dxStart <= secondOffsetX * 1.15) {
+            for (var k = clusterStart; k < clusterEnd; k++) {
+              final existing = segNotes[k].$1;
+              if ((cand.center.x - existing.center.x).abs() <= secondOffsetX &&
+                  (cand.center.y - existing.center.y).abs() <= secondMaxDy) {
+                adjacentSecond = true;
+                break;
+              }
+            }
+          }
+          if (alignedChord || adjacentSecond) {
+            clusterEnd++;
+          } else {
+            break;
+          }
         }
 
         double sumX = 0;

@@ -15,11 +15,13 @@ class AppSettings extends ChangeNotifier {
   static const _kColorsEnabled = 'colors_enabled';
   static const _kAutoCenter = 'auto_center_by_barlines';
   static const _kStaveFocusMode = 'stave_focus_mode';
+  static const _kHalfPageTurn = 'half_page_turn';
   static const _kContinuousScroll = 'continuous_scroll';
   static const _kHorizontalStaveStrip = 'horizontal_stave_strip';
   static const _kStaveVerticalPadding = 'stave_vertical_padding';
   static const _kShowPlayedNoteBoxes = 'show_played_note_boxes';
   static const _kShowPlayheadCursor = 'show_playhead_cursor';
+  static const _kShowCursorDetectedNotes = 'show_cursor_detected_notes';
   static const _kLimitRecoveryToScreen = 'limit_recovery_to_screen';
   static const _kTwoPageSpread = 'two_page_spread_tablet';
   static const _kSavedPracticeSections = 'saved_practice_sections_v1';
@@ -34,11 +36,13 @@ class AppSettings extends ChangeNotifier {
   bool _colorsEnabled = true;
   bool _autoCenterByBarlines = true;
   bool _staveFocusMode = false;
+  bool _halfPageTurn = false;
   bool _continuousScroll = true;
   bool _horizontalStaveStrip = false;
   double _staveVerticalPadding = 0.35;
   bool _showPlayedNoteBoxes = true;
   bool _showPlayheadCursor = true;
+  bool _showCursorDetectedNotes = false;
   bool _limitRecoveryToScreen = true;
   bool _twoPageSpreadOnTablet = true;
   Map<String, List<PracticeSection>> _savedPracticeSections = {};
@@ -51,11 +55,13 @@ class AppSettings extends ChangeNotifier {
   bool get colorsEnabled => _colorsEnabled;
   bool get autoCenterByBarlines => _autoCenterByBarlines;
   bool get staveFocusMode => _staveFocusMode;
+  bool get halfPageTurn => _halfPageTurn;
   bool get continuousScroll => _continuousScroll;
   bool get horizontalStaveStrip => _horizontalStaveStrip;
   double get staveVerticalPadding => _staveVerticalPadding;
   bool get showPlayedNoteBoxes => _showPlayedNoteBoxes;
   bool get showPlayheadCursor => _showPlayheadCursor;
+  bool get showCursorDetectedNotes => _showCursorDetectedNotes;
   bool get limitRecoveryToScreen => _limitRecoveryToScreen;
   bool get twoPageSpreadOnTablet => _twoPageSpreadOnTablet;
 
@@ -94,11 +100,13 @@ class AppSettings extends ChangeNotifier {
     _colorsEnabled = _prefs!.getBool(_kColorsEnabled) ?? true;
     _autoCenterByBarlines = _prefs!.getBool(_kAutoCenter) ?? true;
     _staveFocusMode = _prefs!.getBool(_kStaveFocusMode) ?? false;
+    _halfPageTurn = _staveFocusMode && (_prefs!.getBool(_kHalfPageTurn) ?? false);
     _continuousScroll = _prefs!.getBool(_kContinuousScroll) ?? true;
     _horizontalStaveStrip = _prefs!.getBool(_kHorizontalStaveStrip) ?? false;
     _staveVerticalPadding = (_prefs!.getDouble(_kStaveVerticalPadding) ?? 0.35).clamp(0.0, 1.0);
     _showPlayedNoteBoxes = _prefs!.getBool(_kShowPlayedNoteBoxes) ?? true;
     _showPlayheadCursor = _prefs!.getBool(_kShowPlayheadCursor) ?? true;
+    _showCursorDetectedNotes = _prefs!.getBool(_kShowCursorDetectedNotes) ?? false;
     _limitRecoveryToScreen = _prefs!.getBool(_kLimitRecoveryToScreen) ?? true;
     _twoPageSpreadOnTablet = _prefs!.getBool(_kTwoPageSpread) ?? true;
 
@@ -188,7 +196,7 @@ class AppSettings extends ChangeNotifier {
   }
 
   Future<void> setStaveFocusMode(bool enabled) async {
-    if (_staveFocusMode == enabled) return;
+    if (_staveFocusMode == enabled && (enabled || !_halfPageTurn)) return;
     _staveFocusMode = enabled;
     if (enabled) {
       if (!_continuousScroll) {
@@ -199,8 +207,32 @@ class AppSettings extends ChangeNotifier {
         _horizontalStaveStrip = false;
         await _prefs?.setBool(_kHorizontalStaveStrip, false);
       }
+    } else if (_halfPageTurn) {
+      _halfPageTurn = false;
+      await _prefs?.setBool(_kHalfPageTurn, false);
     }
     await _prefs?.setBool(_kStaveFocusMode, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setHalfPageTurn(bool enabled) async {
+    if (_halfPageTurn == enabled && (!enabled || _staveFocusMode)) return;
+    _halfPageTurn = enabled;
+    if (enabled) {
+      if (!_staveFocusMode) {
+        _staveFocusMode = true;
+        await _prefs?.setBool(_kStaveFocusMode, true);
+      }
+      if (!_continuousScroll) {
+        _continuousScroll = true;
+        await _prefs?.setBool(_kContinuousScroll, true);
+      }
+      if (_horizontalStaveStrip) {
+        _horizontalStaveStrip = false;
+        await _prefs?.setBool(_kHorizontalStaveStrip, false);
+      }
+    }
+    await _prefs?.setBool(_kHalfPageTurn, enabled);
     notifyListeners();
   }
 
@@ -217,6 +249,10 @@ class AppSettings extends ChangeNotifier {
     if (enabled && _staveFocusMode) {
       _staveFocusMode = false;
       await _prefs?.setBool(_kStaveFocusMode, false);
+    }
+    if (enabled && _halfPageTurn) {
+      _halfPageTurn = false;
+      await _prefs?.setBool(_kHalfPageTurn, false);
     }
     await _prefs?.setBool(_kHorizontalStaveStrip, enabled);
     notifyListeners();
@@ -241,6 +277,13 @@ class AppSettings extends ChangeNotifier {
     if (_showPlayheadCursor == enabled) return;
     _showPlayheadCursor = enabled;
     await _prefs?.setBool(_kShowPlayheadCursor, enabled);
+    notifyListeners();
+  }
+
+  Future<void> setShowCursorDetectedNotes(bool enabled) async {
+    if (_showCursorDetectedNotes == enabled) return;
+    _showCursorDetectedNotes = enabled;
+    await _prefs?.setBool(_kShowCursorDetectedNotes, enabled);
     notifyListeners();
   }
 

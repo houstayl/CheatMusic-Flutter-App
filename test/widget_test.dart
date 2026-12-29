@@ -37,6 +37,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -391,8 +392,10 @@ void main() {
         findsOneWidget,
       );
 
-      // Folder breadcrumb text has no ellipsis truncation
-      final dirText = tester.widget<Text>(find.text(tempDir.path));
+      // Folder breadcrumb shows clean root folder name (not raw full path) without ellipsis
+      final rootName = p.basename(tempDir.path);
+      expect(find.text(tempDir.path), findsNothing);
+      final dirText = tester.widget<Text>(find.text(rootName));
       expect(dirText.maxLines, isNull);
       expect(dirText.overflow, isNot(TextOverflow.ellipsis));
 
@@ -583,13 +586,22 @@ void main() {
       final titleFinder = find.text('Very Long Score Title Without Ellipses');
       await pumpUntilFound(tester, titleFinder);
 
+      // Reader top-bar title stays compact on 1 line with ellipsis
       final titleText = tester.widget<Text>(titleFinder);
-      expect(titleText.maxLines, isNull);
-      expect(titleText.overflow, isNot(TextOverflow.ellipsis));
+      expect(titleText.maxLines, 1);
+      expect(titleText.overflow, TextOverflow.ellipsis);
 
-      // Switch to Edit and Add modes on 320px screen
-      await tester.tap(find.text('Edit'));
+      // Compact View Mode uses a single-row top bar with an Edit icon button (no View/Edit/Add 2nd row yet)
+      expect(find.byTooltip('Edit Annotations'), findsOneWidget);
+      expect(find.text('Add'), findsNothing);
+
+      // Record chip is removed from Vertical Scroll bottom bar (lives in More Options menu)
+      expect(find.text('Record'), findsNothing);
+
+      // Tap Edit icon -> expands mode switcher so Edit and Add modes are accessible on 320px screen
+      await tester.tap(find.byTooltip('Edit Annotations'));
       await tester.pump();
+      expect(find.text('Add'), findsOneWidget);
       await tester.tap(find.text('Add'));
       await tester.pump();
     } finally {
@@ -1074,6 +1086,8 @@ void main() {
       await tester.pumpAndSettle();
 
       // Open Practice Sections sheet and verify presets + zero overflow on 320px screen
+      await tester.ensureVisible(find.text('Loop'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Loop'));
       await tester.pumpAndSettle();
       expect(find.text('Practice Sections'), findsOneWidget);
@@ -1086,6 +1100,8 @@ void main() {
       expect(find.text('Loop: Stave 1 (P1)'), findsOneWidget);
 
       // Open Stave Padding quick sheet and verify zero overflow
+      await tester.ensureVisible(find.text('Pad 35%'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('Pad 35%'));
       await tester.pumpAndSettle();
       expect(find.text('Stave Top & Bottom Padding'), findsOneWidget);
@@ -1472,6 +1488,9 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('Horizontal Scroll'), findsOneWidget);
+    // Switch to Practice tab for Mic & Audio Follow toggles
+    await tester.tap(find.text('Practice'));
+    await tester.pumpAndSettle();
     final limitFinder = find.text('Limit Stuck Recovery to Screen');
     expect(limitFinder, findsOneWidget);
     expect(
@@ -1734,12 +1753,13 @@ void main() {
     expect(AudioScoreAligner.eventIndexAt(keyframes, durationMs - 2000, 80), greaterThanOrEqualTo(75));
   });
 
-  testWidgets('ComposersStoreScreen lists 36 composers, filters cleanly, and opens from LibraryScreen',
+  testWidgets('ComposersStoreScreen lists 38 cheatmusic.org collections, filters cleanly, and opens from LibraryScreen',
       (tester) async {
-    expect(kComposerPacks.length, 36);
-    expect(kComposerPacks.map((p) => p.id).toSet().length, 36);
+    expect(kComposerPacks.length, 38);
+    expect(kComposerPacks.map((p) => p.id).toSet().length, 38);
     for (final pack in kComposerPacks) {
       expect(pack.productUrl, startsWith('https://cheatmusic.org/'));
+      expect(pack.priceLabel, isNotNull);
     }
 
     SharedPreferences.setMockInitialValues({});
@@ -1777,7 +1797,7 @@ void main() {
 
     expect(find.byType(ComposersStoreScreen), findsOneWidget);
     expect(find.text('Composers Store'), findsOneWidget);
-    expect(find.text('36 Composer Collections'), findsOneWidget);
+    expect(find.text('38 Composer Collections'), findsOneWidget);
 
     // Verify era grouping/filter chips are removed from Composers Store
     expect(find.widgetWithText(ChoiceChip, 'Baroque'), findsNothing);
@@ -1788,13 +1808,13 @@ void main() {
     // Search narrows down to Bach cleanly
     await tester.enterText(find.byType(TextField), 'Bach');
     await tester.pumpAndSettle();
-    expect(find.text('Johann Sebastian Bach'), findsOneWidget);
-    expect(find.text('Frédéric Chopin'), findsNothing);
+    expect(find.text('Bach Collection'), findsOneWidget);
+    expect(find.text('Chopin Collection'), findsNothing);
 
     // Clear search restores full ungrouped list
     await tester.tap(find.byIcon(Icons.clear_rounded));
     await tester.pumpAndSettle();
-    expect(find.text('Johann Sebastian Bach'), findsOneWidget);
+    expect(find.text('All Composers Collection'), findsOneWidget);
 
     // Go back to LibraryScreen and verify CheatMusic Community drawer opens from 3-dots menu and links to Composers Store
     Navigator.of(tester.element(find.byType(ComposersStoreScreen))).pop();
@@ -1849,6 +1869,9 @@ void main() {
         ),
       ),
     );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Practice'));
     await tester.pumpAndSettle();
 
     final cursorTile = find.text('Show Playhead Cursor');
@@ -2516,17 +2539,21 @@ void main() {
         pageIndex: 1,
         segmentIndex: 4,
       ),
-      // User scrolled back manually to rescue cursor
+      // User dragged cursor back manually to rescue cursor after the +32 jump
       const MicDiagnosticTraceEntry(
         timeMs: 5600,
-        type: 'manual_sync',
+        type: 'cursor_drag',
         prevEventIndex: 42,
         nextEventIndex: 11,
         delta: -31,
+        dragStartTimeMs: 5200,
+        dragDurationMs: 400,
+        wasTargetOffScreen: true,
+        visibleBounds: [32, 48],
         pageIndex: 0,
         segmentIndex: 1,
       ),
-      // Big backward jump (-8 beats) without a nearby user flag
+      // Big backward jump (-8 beats) without a nearby user drag
       const MicDiagnosticTraceEntry(
         timeMs: 9100,
         type: 'detected',
@@ -2541,31 +2568,44 @@ void main() {
       ),
     ];
 
-    // User tapped Flag Jump 1.2s after the +32 jump
-    final userFlags = <MicFollowErrorMarker>[
+    // User manually dragged cursor back 1.4s after the +32 jump
+    final userDrags = <MicFollowErrorMarker>[
       const MicFollowErrorMarker(
-        id: 'user_5400_1',
-        timeMs: 5400,
-        eventIndex: 42,
-        pageIndex: 1,
-        segmentIndex: 4,
+        id: 'drag_5600_1',
+        timeMs: 5600,
+        eventIndex: 11,
+        pageIndex: 0,
+        segmentIndex: 1,
+        fromEventIndex: 42,
+        fromPageIndex: 1,
+        fromSegmentIndex: 4,
+        delta: -31,
         heardLabel: 'E4',
         autoDetected: false,
-        issueType: MicFollowIssueTypes.jumpedAhead,
+        source: MicFollowMarkerSource.cursorDrag,
+        issueType: MicFollowIssueTypes.offScreen,
+        dragStartTimeMs: 5200,
+        dragDurationMs: 400,
+        wasTargetOffScreen: true,
+        visibleBoundsBefore: [32, 48],
+        recentHeardNotes: ['C4@0:01.0', 'E4@0:04.2'],
         note: 'Still on bar 3, page 1',
       ),
     ];
 
     final merged = MicFollowDiagnosticExporter.mergeWithAutoDetectedJumps(
-      userMarkers: userFlags,
+      userMarkers: userDrags,
       trace: trace,
       timeline: timeline,
     );
-    // Should merge user flag with the +32 jump (2 markers total, not 3)
+    // Should merge user drag with the +32 jump (2 markers total, not 3), preserving drag ground truth
     expect(merged.length, 2);
     expect(merged[0].autoDetected, isFalse);
-    expect(merged[0].fromEventIndex, 10);
-    expect(merged[0].delta, 32);
+    expect(merged[0].isManualDrag, isTrue);
+    expect(merged[0].rescuedBigJump, isTrue);
+    expect(merged[0].fromEventIndex, 42);
+    expect(merged[0].eventIndex, 11);
+    expect(merged[0].delta, -31);
     expect(merged[1].autoDetected, isTrue);
     expect(merged[1].issueType, MicFollowIssueTypes.jumpedBack);
     expect(merged[1].delta, -8);
@@ -2593,6 +2633,17 @@ void main() {
         timeline: timeline,
         trace: trace,
         markers: merged,
+        contextTags: const ['Acoustic Piano', 'First Sight-Read'],
+        audioHealth: const MicAudioHealthSummary(
+          totalFrames: 250,
+          activeFrames: 210,
+          silentFrames: 40,
+          broadbandRejectedFrames: 12,
+          clippingFrames: 0,
+          avgActiveRms: 0.065,
+          peakRms: 0.24,
+          estimatedTuningCents: 4.5,
+        ),
         sessionNotes: 'Upright piano, phone on music stand',
       );
       zipFile = await MicFollowDiagnosticExporter.buildDiagnosticZip(
@@ -2610,13 +2661,20 @@ void main() {
       expect(summaryText, contains('Bach Invention 1'));
       expect(summaryText, contains('Upright piano'));
       expect(summaryText, contains('Still on bar 3, page 1'));
-      expect(summaryText, contains('Manual Scroll Rescues'));
+      expect(summaryText, contains('Manual Cursor Drags'));
+      expect(summaryText, contains('OFF-SCREEN'));
+      expect(summaryText, contains('Audio healthy'));
 
       final jsonMap = jsonDecode(
         utf8.decode(decoded.firstWhere((f) => f.name == 'session.json').content as List<int>),
       ) as Map<String, dynamic>;
-      expect(jsonMap['schemaVersion'], 1);
+      expect(jsonMap['schemaVersion'], 2);
+      expect(jsonMap['optimizationTarget'], 'minimize_manual_cursor_drags');
       expect(jsonMap['readerMode'], 'vertical_scroll_landscape');
+      expect((jsonMap['metrics'] as Map)['manualCursorDrags'], 1);
+      expect((jsonMap['metrics'] as Map)['offScreenDrags'], 1);
+      expect((jsonMap['manualDrags'] as List).length, 1);
+      expect((jsonMap['audioHealth'] as Map)['status'], 'Audio healthy');
       expect((jsonMap['scoreTimeline'] as List).length, 80);
       expect((jsonMap['trace'] as List).length, 4);
       expect((jsonMap['errorMarkers'] as List).length, 2);
@@ -2626,56 +2684,63 @@ void main() {
     });
     addTearDown(() => tester.runAsync(() => tempDir.delete(recursive: true)));
 
-    // Verify SightReadRecordBar Flag Jump button + MicFollowDiagnosticSheet UI without overflow
-    int flags = 0;
+    // Verify SightReadRecordBar replaces Flag Jump with automatic drag counter + upgraded MicFollowDiagnosticSheet UI
     await tester.pumpWidget(
       MaterialApp(
         theme: ThemeData.dark(useMaterial3: true),
-        home: StatefulBuilder(
-          builder: (ctx, setState) => Scaffold(
-            body: Column(
-              children: [
-                SightReadRecordBar(
-                  recordingDurationMs: 12000,
-                  flaggedErrorCount: flags,
-                  showBoxes: false,
-                  showCursor: true,
-                  onStopAndSave: () {},
-                  onFlagError: () => setState(() => flags++),
-                  onToggleBoxes: (_) {},
-                  onToggleCursor: (_) {},
-                ),
-                Expanded(
-                  child: MicFollowDiagnosticSheet(
-                    recording: SightReadingRecording(
-                      audioPath: '${tempDir.path}/audio.wav',
-                      durationMs: 12000,
-                      rawHits: const [(0, 0), (4200, 42)],
-                      timelineLength: timeline.length,
-                      initialEventIndex: 0,
-                      diagnosticTrace: trace,
-                      flaggedMarkers: userFlags,
+        home: Scaffold(
+          body: Column(
+            children: [
+              SightReadRecordBar(
+                recordingDurationMs: 12000,
+                manualDragCount: 1,
+                showBoxes: false,
+                showCursor: true,
+                onStopAndSave: () {},
+                onToggleBoxes: (_) {},
+                onToggleCursor: (_) {},
+              ),
+              Expanded(
+                child: MicFollowDiagnosticSheet(
+                  recording: SightReadingRecording(
+                    audioPath: '${tempDir.path}/audio.wav',
+                    durationMs: 12000,
+                    rawHits: const [(0, 0), (4200, 42), (5600, 11)],
+                    timelineLength: timeline.length,
+                    initialEventIndex: 0,
+                    diagnosticTrace: trace,
+                    flaggedMarkers: userDrags,
+                    audioHealth: const MicAudioHealthSummary(
+                      totalFrames: 250,
+                      activeFrames: 210,
+                      silentFrames: 40,
+                      broadbandRejectedFrames: 12,
+                      clippingFrames: 0,
+                      avgActiveRms: 0.065,
+                      peakRms: 0.24,
+                      estimatedTuningCents: 4.5,
                     ),
-                    scoreFileName: 'Bach Invention 1',
-                    readerMode: 'vertical_scroll_landscape',
-                    orientation: 'landscape',
-                    limitRecoveryToScreen: false,
-                    timeline: timeline,
                   ),
+                  scoreFileName: 'Bach Invention 1',
+                  readerMode: 'vertical_scroll_landscape',
+                  orientation: 'landscape',
+                  limitRecoveryToScreen: false,
+                  timeline: timeline,
                 ),
-              ],
-            ),
+              ),
+            ],
           ),
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Flag Jump'), findsOneWidget);
-    await tester.tap(find.text('Flag Jump'));
-    await tester.pump();
-    expect(find.text('Flag Jump (1)'), findsOneWidget);
+    expect(find.text('Flag Jump'), findsNothing);
+    expect(find.text('1 drag'), findsOneWidget);
     expect(find.text('Mic Follow Session Report'), findsOneWidget);
+    expect(find.text('1 Manual Cursor Drag'), findsOneWidget);
+    expect(find.text('Acoustic Piano'), findsOneWidget);
+    expect(find.text('Target was off-screen'), findsOneWidget);
     expect(find.text('Save & Share Report (.zip)'), findsOneWidget);
   });
 
@@ -2883,12 +2948,11 @@ void main() {
                 if (!recHidden)
                   SightReadRecordBar(
                     recordingDurationMs: 42000,
-                    flaggedErrorCount: 1,
+                    manualDragCount: 1,
                     showBoxes: true,
                     showCursor: true,
                     showCursorNotes: showCursorNotes,
                     onStopAndSave: () {},
-                    onFlagError: () {},
                     onHide: () => setState(() => recHidden = true),
                     onToggleBoxes: (_) {},
                     onToggleCursor: (_) {},
@@ -3187,7 +3251,7 @@ void main() {
   });
 
   testWidgets(
-      'Half-Page Turn shows in vertical scroll without Mic Follow, hides in Page Flip/Horizontal, auto-enables Stave-Snap, and Page Flip toggle replaces Vertical Scroll',
+      'Half-Page Turn shows in vertical scroll without Mic Follow, hides in Page Flip/Horizontal, works independently of Stave-Snap, and Page Flip toggle replaces Vertical Scroll',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
     final settings = AppSettings();
@@ -3216,7 +3280,7 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    expect(find.text('Half-Page Turn (Landscape)'), findsOneWidget);
+    expect(find.text('Half-Page Turn'), findsOneWidget);
     expect(find.text('Vertical Scroll'), findsNothing);
     expect(find.text('Page Flip'), findsOneWidget);
     expect(settings.continuousScroll, isTrue);
@@ -3227,31 +3291,32 @@ void main() {
     await tester.tap(find.text('Page Flip'));
     await tester.pumpAndSettle();
     expect(settings.continuousScroll, isFalse);
-    expect(find.text('Half-Page Turn (Landscape)'), findsNothing);
+    expect(find.text('Half-Page Turn'), findsNothing);
     await tester.ensureVisible(find.text('Page Flip'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Page Flip'));
     await tester.pumpAndSettle();
     expect(settings.continuousScroll, isTrue);
-    expect(find.text('Half-Page Turn (Landscape)'), findsOneWidget);
+    expect(find.text('Half-Page Turn'), findsOneWidget);
 
-    // 2. Enabling Half-Page Turn auto-turns on Stave-Snap
+    // 2. Enabling Half-Page Turn works independently without forcing Stave-Snap on
     expect(settings.staveFocusMode, isFalse);
     expect(settings.halfPageTurn, isFalse);
-    await tester.ensureVisible(find.text('Half-Page Turn (Landscape)'));
+    await tester.ensureVisible(find.text('Half-Page Turn'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Half-Page Turn (Landscape)'));
+    await tester.tap(find.text('Half-Page Turn'));
     await tester.pumpAndSettle();
     expect(settings.halfPageTurn, isTrue);
-    expect(settings.staveFocusMode, isTrue);
+    expect(settings.staveFocusMode, isFalse);
 
-    // Turning off Stave-Snap must also turn off Half-Page Turn (locked together)
+    // Turning Stave-Snap on and off preserves Half-Page Turn (switches between L/R stave split and T/B page split)
+    await settings.setStaveFocusMode(true);
+    expect(settings.staveFocusMode, isTrue);
+    expect(settings.halfPageTurn, isTrue);
     await settings.setStaveFocusMode(false);
     expect(settings.staveFocusMode, isFalse);
-    expect(settings.halfPageTurn, isFalse);
-    await settings.setHalfPageTurn(true);
     expect(settings.halfPageTurn, isTrue);
-    expect(settings.staveFocusMode, isTrue);
+    await settings.setStaveFocusMode(true);
 
     // 3. Open CmusicReaderScreen in Landscape vertical scroll with Mic Follow OFF -> Half-Page chip is shown, Auto-Fit is hidden
     tester.view.physicalSize = const Size(920, 480);
@@ -3346,6 +3411,7 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     final settings = AppSettings();
     await settings.load();
+    await settings.setStaveFocusMode(true);
     await settings.setHalfPageTurn(true);
 
     const path = 'assets/starter_scores/Bach Minuet in G major, BWV Anh. 114.cmusic';
@@ -3723,6 +3789,860 @@ void main() {
 
     await tester.pumpAndSettle();
     expect(interactionActive, isFalse);
+  });
+
+  testWidgets(
+      'LibraryScreen shows clean relative breadcrumbs, tappable parent segments, and quick root-folder switcher',
+      (tester) async {
+    late AppSettings settings;
+    late Directory rootA;
+    late Directory rootB;
+
+    await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      settings = AppSettings();
+      await settings.load();
+
+      rootA = await Directory.systemTemp.createTemp('lib_root_a_');
+      rootB = await Directory.systemTemp.createTemp('lib_root_b_');
+      final subDir = await Directory('${rootA.path}/Chopin/Nocturnes').create(recursive: true);
+      await File('${subDir.path}/Op9No2.pdf').writeAsBytes([0x25, 0x50, 0x44, 0x46]);
+      await File('${rootB.path}/Bach.pdf').writeAsBytes([0x25, 0x50, 0x44, 0x46]);
+
+      await settings.addRootDirectory(rootA.path);
+      await settings.addRootDirectory(rootB.path);
+    });
+
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: LibraryScreen(settings: settings),
+        ),
+      );
+
+      final rootAName = p.basename(rootA.path);
+      final rootBName = p.basename(rootB.path);
+      await pumpUntilFound(tester, find.text('Chopin'));
+
+      // Raw full path is replaced by clean folder name
+      expect(find.text(rootA.path), findsNothing);
+      expect(find.text(rootAName), findsOneWidget);
+
+      // Drill into Chopin -> Nocturnes
+      await tester.tap(find.text('Chopin'));
+      await pumpUntilFound(tester, find.text('Nocturnes'));
+      await tester.tap(find.text('Nocturnes'));
+      await pumpUntilFound(tester, find.text('Op9No2'));
+
+      // Breadcrumb shows rootA > Chopin > Nocturnes
+      expect(find.text(rootAName), findsOneWidget);
+      expect(find.text('Chopin'), findsOneWidget);
+      expect(find.text('Nocturnes'), findsOneWidget);
+
+      // Tap root segment in breadcrumb to jump straight back to rootA
+      await tester.tap(find.text(rootAName));
+      await tester.pump();
+      expect(find.text('Nocturnes'), findsNothing);
+      await pumpUntilFound(
+        tester,
+        find.descendant(of: find.byType(Card), matching: find.text('Chopin')),
+      );
+
+      // Use quick root-folder switcher to jump directly to rootB
+      await tester.tap(find.byTooltip('Switch Library Folder'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(rootBName));
+      await pumpUntilFound(tester, find.text('Bach'));
+      expect(find.text('Bach'), findsOneWidget);
+    } finally {
+      await tester.runAsync(() async {
+        await rootA.delete(recursive: true);
+        await rootB.delete(recursive: true);
+      });
+    }
+  });
+
+  testWidgets(
+      'DisplaySettingsSheet groups controls by section, shows single Custom palette row, and resets custom colors',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+    await settings.setHorizontalStaveStrip(true);
+    await settings.setCustomLetterColor('c', const Color(0xFF123456));
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: DisplaySettingsSheet(settings: settings, showReaderControls: true),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Grouped tabs & section headers
+    expect(find.text('Reading Layout'), findsOneWidget);
+
+    await tester.tap(find.text('Practice'));
+    await tester.pumpAndSettle();
+    expect(find.text('Mic & Audio Follow'), findsOneWidget);
+
+    await tester.tap(find.text('Colors'));
+    await tester.pumpAndSettle();
+    expect(find.text('Color Scheme'), findsOneWidget);
+    expect(find.text('Sheet Preview'), findsOneWidget);
+
+    // No duplicate A-G row: exactly 2 'C' badges (Default card + Custom card)
+    expect(find.text('C'), findsNWidgets(2));
+    expect(find.text('Tap any note above to customize its color'), findsOneWidget);
+
+    // Reset button restores default colors
+    expect(settings.hasCustomColorOverrides, isTrue);
+    final resetBtn = find.text('Reset');
+    await tester.ensureVisible(resetBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(resetBtn);
+    await tester.pumpAndSettle();
+
+    expect(settings.hasCustomColorOverrides, isFalse);
+    expect(
+      settings.activeScheme.colorForLetter('c').toARGB32(),
+      kDefaultCheatMusicColors['c']!.toARGB32(),
+    );
+  });
+
+  testWidgets(
+      'LibraryScreen reopens the last open folder and subfolder across app restarts instead of Starter Scores',
+      (tester) async {
+    late Directory parentTemp;
+    late Directory starterDir;
+    late Directory userRoot;
+    late Directory userSubDir;
+
+    await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      parentTemp = await Directory.systemTemp.createTemp('restart_folder_test_');
+      starterDir = await Directory('${parentTemp.path}/Starter Scores').create(recursive: true);
+      userRoot = await Directory('${parentTemp.path}/My Sheet Music').create(recursive: true);
+      userSubDir = await Directory('${userRoot.path}/Debussy').create(recursive: true);
+      await File('${starterDir.path}/StarterPiece.pdf').writeAsBytes([0x25, 0x50, 0x44, 0x46]);
+      await File('${userSubDir.path}/ClairDeLune.pdf').writeAsBytes([0x25, 0x50, 0x44, 0x46]);
+    });
+
+    try {
+      // Session 1: Starter Scores was added first, then user added their own root and opened Debussy/
+      final settings1 = AppSettings();
+      await tester.runAsync(() async {
+        await settings1.load();
+        await settings1.addRootDirectory(starterDir.path, userSelected: false);
+        await settings1.addRootDirectory(userRoot.path, userSelected: true);
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: LibraryScreen(settings: settings1),
+        ),
+      );
+
+      // Even before any navigation, prefers user root over Starter Scores
+      await pumpUntilFound(tester, find.text('Debussy'));
+      await tester.tap(find.text('Debussy'));
+      await pumpUntilFound(tester, find.text('ClairDeLune'));
+
+      // Session 2: Simulate full app restart with a fresh AppSettings instance
+      final settings2 = AppSettings();
+      await tester.runAsync(() => settings2.load());
+      expect(settings2.lastActiveRootDirectory, userRoot.path);
+      expect(settings2.lastBrowseDirectory, userSubDir.path);
+      expect(settings2.showPlayheadCursor, isTrue);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: LibraryScreen(settings: settings2),
+        ),
+      );
+      await pumpUntilFound(tester, find.text('ClairDeLune'));
+      expect(find.text('ClairDeLune'), findsOneWidget);
+      expect(find.text('StarterPiece'), findsNothing);
+    } finally {
+      await tester.runAsync(() => parentTemp.delete(recursive: true));
+    }
+  });
+
+  testWidgets('Horizontal Scroll includes Auto-Fit option in DisplaySettingsSheet and trims/restores horizontal whitespace',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final settings = AppSettings();
+    await settings.load();
+    await settings.setHorizontalStaveStrip(true);
+
+    tester.view.physicalSize = const Size(420, 760);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData.dark(useMaterial3: true),
+        home: Scaffold(
+          body: DisplaySettingsSheet(
+            settings: settings,
+            showReaderControls: true,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Auto-Fit'), findsOneWidget);
+    expect(settings.autoCenterByBarlines, isTrue);
+    await tester.ensureVisible(find.text('Auto-Fit'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Auto-Fit'));
+    await tester.pumpAndSettle();
+    expect(settings.autoCenterByBarlines, isFalse);
+
+    // Verify StaveStripFraming trims side whitespace tightly to music features EVEN when
+    // full-width staff_lines (0..999) are present, and preserves full page width when disabled.
+    final doc = CmusicDocument(
+      formatVersion: 1,
+      fileName: 'test.cmusic',
+      numPages: 1,
+      imageWidths: const [1000],
+      imageHeights: const [1400],
+      letterColorsBgr: const {},
+      typeColorsBgr: const {},
+      interpretTrebleAsAlto: false,
+      interpretBassAsTenor: false,
+      sourcePath: '',
+      pages: [
+        CmusicPage(
+          index: 0,
+          imageEntry: 'images/page_0.png',
+          bwImageEntry: 'bw/page_0.png',
+          width: 1000,
+          height: 1400,
+          staffLines: [
+            CmusicStaffLine(
+              topleft: CmusicPoint(0, 120),
+              bottomright: CmusicPoint(999, 122),
+              center: CmusicPoint(499, 121),
+            ),
+            CmusicStaffLine(
+              topleft: CmusicPoint(0, 260),
+              bottomright: CmusicPoint(999, 262),
+              center: CmusicPoint(499, 261),
+            ),
+          ],
+          barlines: [
+            CmusicFeature(
+              type: 'barline',
+              topleft: CmusicPoint(200, 100),
+              bottomright: CmusicPoint(210, 300),
+              center: CmusicPoint(205, 200),
+            ),
+            CmusicFeature(
+              type: 'barline',
+              topleft: CmusicPoint(800, 100),
+              bottomright: CmusicPoint(810, 300),
+              center: CmusicPoint(805, 200),
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final trimmed = StaveStripFraming.extractAll(doc, trimHorizontalWhitespace: true);
+    final untrimmed = StaveStripFraming.extractAll(doc, trimHorizontalWhitespace: false);
+    expect(trimmed.length, 1);
+    expect(untrimmed.length, 1);
+    expect(trimmed.first.leftX, closeTo(190.0, 2.0));
+    expect(trimmed.first.rightX, closeTo(820.0, 2.0));
+    expect(untrimmed.first.leftX, 0.0);
+    expect(untrimmed.first.rightX, 1000.0);
+
+    // Also verify on a real bundled score with full-width staff_lines (Beethoven Für Elise)
+    final session = await tester.runAsync(
+      () => CmusicArchiveSession.open('assets/starter_scores/Beethoven Für Elise, WoO 59.cmusic'),
+    );
+    expect(session, isNotNull);
+    final realTrimmed = StaveStripFraming.extractAll(
+      session!.document,
+      trimHorizontalWhitespace: true,
+    );
+    final realUntrimmed = StaveStripFraming.extractAll(
+      session.document,
+      trimHorizontalWhitespace: false,
+    );
+    expect(realTrimmed.length, greaterThanOrEqualTo(6));
+    for (var i = 0; i < realTrimmed.length; i++) {
+      expect(realTrimmed[i].leftX, greaterThan(200.0));
+      expect(realTrimmed[i].rightX, lessThan(realTrimmed[i].pageWidth - 200.0));
+      expect(realUntrimmed[i].leftX, 0.0);
+      expect(realUntrimmed[i].rightX, realUntrimmed[i].pageWidth);
+    }
+  });
+
+  testWidgets('Import .zip is moved from Library filter chips into the Home screen 3-dots menu',
+      (tester) async {
+    late Directory tempRoot;
+    late AppSettings settings;
+
+    await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      tempRoot = await Directory.systemTemp.createTemp('import_zip_menu_test_');
+      await File('${tempRoot.path}/Sample.pdf').writeAsBytes([0x25, 0x50, 0x44, 0x46]);
+      settings = AppSettings();
+      await settings.load();
+      await settings.addRootDirectory(tempRoot.path, userSelected: true);
+    });
+
+    try {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: LibraryScreen(settings: settings),
+        ),
+      );
+      await pumpUntilFound(tester, find.text('Sample'));
+
+      // Not in the filter chip bar
+      expect(find.widgetWithText(ActionChip, 'Import .zip'), findsNothing);
+      expect(find.text('Import .zip'), findsNothing);
+
+      // Present inside the top-right 3-dots overflow menu
+      await tester.tap(find.byTooltip('More Options'));
+      await tester.pumpAndSettle();
+      expect(find.text('Import .zip'), findsOneWidget);
+    } finally {
+      await tester.runAsync(() => tempRoot.delete(recursive: true));
+    }
+  });
+
+  test('PageHalfTurnState steps, advances, and snaps split fraction to inter-stave gaps', () {
+    var s = const PageHalfTurnState.single(0);
+    s = s.step(1, totalPages: 3);
+    expect(s, const PageHalfTurnState(topPageIndex: 1, bottomPageIndex: 0));
+    s = s.step(1, totalPages: 3);
+    expect(s, const PageHalfTurnState.single(1));
+    s = s.step(1, totalPages: 3);
+    expect(s, const PageHalfTurnState(topPageIndex: 2, bottomPageIndex: 1));
+    s = s.step(1, totalPages: 3);
+    expect(s, const PageHalfTurnState.single(2));
+    expect(s.step(1, totalPages: 3), const PageHalfTurnState.single(2));
+
+    // Exact inverse stepping backward
+    s = s.step(-1, totalPages: 3);
+    expect(s, const PageHalfTurnState(topPageIndex: 2, bottomPageIndex: 1));
+    s = s.step(-1, totalPages: 3);
+    expect(s, const PageHalfTurnState.single(1));
+    s = s.step(-1, totalPages: 3);
+    expect(s, const PageHalfTurnState(topPageIndex: 1, bottomPageIndex: 0));
+    s = s.step(-1, totalPages: 3);
+    expect(s, const PageHalfTurnState.single(0));
+    expect(s.step(-1, totalPages: 3), const PageHalfTurnState.single(0));
+
+    // Mic Follow advance: lower half of page 0 turns top half to page 1
+    const start = PageHalfTurnState.single(0);
+    final turnedTop = start.advance(eventPageIndex: 0, fracY: 0.65, totalPages: 3);
+    expect(turnedTop, const PageHalfTurnState(topPageIndex: 1, bottomPageIndex: 0));
+    // Early on page 1 keeps bottom on page 0; moving further into page 1 completes turn
+    expect(
+      turnedTop.advance(eventPageIndex: 1, fracY: 0.15, totalPages: 3),
+      const PageHalfTurnState(topPageIndex: 1, bottomPageIndex: 0),
+    );
+    expect(
+      turnedTop.advance(eventPageIndex: 1, fracY: 0.32, totalPages: 3),
+      const PageHalfTurnState.single(1),
+    );
+
+    // Inter-stave gap snapping avoids slicing a middle grand staff on a 5-stave page
+    final split5 = PageHalfTurnState.splitFractionForStaves(
+      staveVerticalBounds: const [
+        (50, 190),
+        (250, 390),
+        (450, 590),
+        (650, 790),
+        (850, 990),
+      ],
+      pageHeight: 1000,
+    );
+    // Gap between stave 2 & 3 is (390+450)/2 = 420 -> 0.42 (not 0.50 inside stave 3!)
+    expect(split5, closeTo(0.42, 0.01));
+  });
+
+  testWidgets('Vertical scroll Top/Bottom Half-Page turning works via edge taps, flicks, buttons, and pedal keys',
+      (tester) async {
+    late Directory tempDir;
+    late String scorePath;
+    late AppSettings settings;
+
+    await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      settings = AppSettings();
+      await settings.load();
+      await settings.setHalfPageTurn(true);
+
+      tempDir = await Directory.systemTemp.createTemp('page_half_turn_test_');
+      scorePath = '${tempDir.path}/ThreePageScore.cmusic';
+
+      // Create a minimal valid 3-page .cmusic zip archive
+      final archive = Archive();
+      final pagesJson = <Map<String, dynamic>>[];
+      for (var pIdx = 0; pIdx < 3; pIdx++) {
+        pagesJson.add({
+          'index': pIdx,
+          'image': 'images/page_$pIdx.png',
+          'bw_image': 'bw/page_$pIdx.png',
+          'barlines': [
+            {
+              'topleft': [20, 40],
+              'bottomright': [24, 110],
+              'center': [22, 75],
+              'type': 'barline',
+            },
+            {
+              'topleft': [176, 40],
+              'bottomright': [180, 110],
+              'center': [178, 75],
+              'type': 'barline',
+            },
+            {
+              'topleft': [20, 160],
+              'bottomright': [24, 230],
+              'center': [22, 195],
+              'type': 'barline',
+            },
+            {
+              'topleft': [176, 160],
+              'bottomright': [180, 230],
+              'center': [178, 195],
+              'type': 'barline',
+            },
+          ],
+          'notes': [],
+          'accidentals': [],
+        });
+      }
+      archive.addFile(
+        ArchiveFile.bytes(
+          'annotations.json',
+          utf8.encode(
+            jsonEncode({
+              'format_version': 1,
+              'file_name': 'ThreePageScore',
+              'num_pages': 3,
+              'image_widths': [200, 200, 200],
+              'image_heights': [280, 280, 280],
+              'letter_colors': {},
+              'type_colors': {},
+              'pages': pagesJson,
+            }),
+          ),
+        ),
+      );
+      await File(scorePath).writeAsBytes(ZipEncoder().encode(archive));
+    });
+
+    try {
+      // Portrait vertical scroll viewport
+      tester.view.physicalSize = const Size(420, 760);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: CmusicReaderScreen(filePath: scorePath, settings: settings),
+        ),
+      );
+      for (var i = 0; i < 40; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump();
+        if (find.byType(ContinuousSheetViewport).evaluate().isNotEmpty) break;
+      }
+      await tester.pumpAndSettle();
+
+      // Half-Page chip is shown in Portrait vertical scroll
+      expect(find.text('Half-Page'), findsOneWidget);
+
+      final vertState = tester.state<ContinuousSheetViewportState>(
+        find.byType(ContinuousSheetViewport),
+      );
+      expect(vertState.pageHalfTurnState, const PageHalfTurnState.single(0));
+
+      // 1. Right-edge tap (>84% width) turns top half to page 2 while holding bottom on page 1
+      await tester.tapAt(const Offset(390, 380));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(
+        vertState.pageHalfTurnState,
+        const PageHalfTurnState(topPageIndex: 1, bottomPageIndex: 0),
+      );
+      expect(find.text('Half P2 / P1'), findsOneWidget);
+
+      // 2. Second right-edge tap turns bottom half to page 2 (full page 2)
+      await tester.tapAt(const Offset(390, 380));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(vertState.pageHalfTurnState, const PageHalfTurnState.single(1));
+      expect(find.text('Page 2 of 3'), findsOneWidget);
+
+      // 3. Upward flick turns top half to page 3
+      await tester.flingFrom(const Offset(210, 480), const Offset(0, -160), 700);
+      await tester.pumpAndSettle();
+      expect(
+        vertState.pageHalfTurnState,
+        const PageHalfTurnState(topPageIndex: 2, bottomPageIndex: 1),
+      );
+      expect(find.text('Half P3 / P2'), findsOneWidget);
+
+      // 4. Left-edge tap (<16% width) steps back to full page 2
+      await tester.tapAt(const Offset(24, 380));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(vertState.pageHalfTurnState, const PageHalfTurnState.single(1));
+
+      // 5. Bluetooth pedal / keyboard keys (PageDown / PageUp)
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.pageDown);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.pageDown);
+      await tester.pumpAndSettle();
+      expect(
+        vertState.pageHalfTurnState,
+        const PageHalfTurnState(topPageIndex: 2, bottomPageIndex: 1),
+      );
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.pageUp);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.pageUp);
+      await tester.pumpAndSettle();
+      expect(vertState.pageHalfTurnState, const PageHalfTurnState.single(1));
+
+      // 6. Bottom-bar Next Half-Page button steps forward
+      await tester.tap(find.byTooltip('Next Half-Page'));
+      await tester.pumpAndSettle();
+      expect(
+        vertState.pageHalfTurnState,
+        const PageHalfTurnState(topPageIndex: 2, bottomPageIndex: 1),
+      );
+
+      // 7. Rotating to Landscape disables top/bottom page half-page turning (Portrait-only)
+      tester.view.physicalSize = const Size(920, 480);
+      await tester.pumpAndSettle();
+      expect(vertState.widget.pageHalfTurnActive, isFalse);
+      expect(vertState.pageHalfTurnState, isNull);
+    } finally {
+      await tester.runAsync(() => tempDir.delete(recursive: true));
+    }
+  });
+
+  test('MusicFollowService logs a single atomic cursor_drag intervention without preview spam', () {
+    final timeline = List<ScoreBeatEvent>.generate(
+      40,
+      (i) => ScoreBeatEvent(
+        index: i,
+        segmentIndex: i ~/ 10,
+        pageIndex: i ~/ 20,
+        segmentFracX: (i % 10) / 10.0,
+        nativeX: 100.0 + (i % 10) * 80.0,
+        midiNotes: {60 + (i % 12)},
+        pitchClasses: {i % 12},
+        chromaTemplate: Float64List(12),
+      ),
+    );
+    final svc = MusicFollowService(
+      onEventTracked: (_) {},
+      visibleBoundsProvider: () => (20, 35),
+    );
+    addTearDown(svc.dispose);
+    svc.updateTimeline(timeline, initialIndex: 25);
+
+    // Drag from beat 25 -> 24 -> 23 -> ... -> 10 (off-screen backward drag)
+    svc.beginCursorDrag(startEventIndex: 25, timeMsOverride: 8000);
+    for (var idx = 24; idx >= 11; idx--) {
+      svc.updateCursorDragPreview(idx);
+    }
+    expect(svc.manualDragCount, 0);
+
+    final recorded = svc.endCursorDrag(
+      10,
+      timeMsOverride: 8650,
+      recordEvenIfNotRecording: true,
+    );
+    expect(recorded, isTrue);
+    expect(svc.currentEventIndex, 10);
+    expect(svc.manualDragCount, 1);
+
+    // Dragging and dropping back on the same beat logs nothing
+    svc.beginCursorDrag(startEventIndex: 10, timeMsOverride: 9000);
+    final noop = svc.endCursorDrag(
+      10,
+      timeMsOverride: 9200,
+      recordEvenIfNotRecording: true,
+    );
+    expect(noop, isFalse);
+    expect(svc.manualDragCount, 1);
+  });
+
+  testWidgets(
+      'LibraryScreen: tapping CheatMusic logo returns to root, back button confirms exit at root, and all 4 file menu UIs swap cleanly',
+      (tester) async {
+    late Directory tempRoot;
+    late Directory subDir;
+    late Directory nestedDir;
+    late AppSettings settings;
+
+    await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      tempRoot = await Directory.systemTemp.createTemp('library_features_test_');
+      subDir = await Directory('${tempRoot.path}/Chopin').create(recursive: true);
+      nestedDir = await Directory('${subDir.path}/Nocturnes').create(recursive: true);
+      await File('${tempRoot.path}/RootPrelude.cmusic').writeAsBytes([1, 2, 3]);
+      await File('${tempRoot.path}/RootEtude.pdf').writeAsBytes([0x25, 0x50, 0x44, 0x46]);
+      await File('${nestedDir.path}/Op9No2.cmusic').writeAsBytes([1, 2, 3]);
+
+      settings = AppSettings();
+      await settings.load();
+      await settings.addRootDirectory(tempRoot.path, userSelected: true);
+    });
+
+    try {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: LibraryScreen(settings: settings),
+        ),
+      );
+      await pumpUntilFound(tester, find.text('Chopin'));
+
+      // 1. Navigate two levels deep: Chopin -> Nocturnes
+      await tester.tap(find.text('Chopin'));
+      await pumpUntilFound(tester, find.text('Nocturnes'));
+      await tester.tap(find.text('Nocturnes'));
+      await pumpUntilFound(tester, find.text('Op9No2'));
+
+      // 2. Back button inside subfolder navigates up without showing exit confirmation dialog
+      await tester.binding.handlePopRoute();
+      await pumpUntilFound(tester, find.text('Nocturnes'));
+      expect(find.text('Exit CheatMusic?'), findsNothing);
+
+      // 3. Re-enter Nocturnes, then tap the CheatMusic logo -> jumps directly back to root folder!
+      await tester.tap(find.text('Nocturnes'));
+      await pumpUntilFound(tester, find.text('Op9No2'));
+      await tester.tap(find.byTooltip('Go to Root Folder'));
+      await pumpUntilFound(tester, find.text('RootPrelude'));
+      expect(find.text('Chopin'), findsOneWidget);
+      expect(find.text('RootPrelude'), findsOneWidget);
+
+      // 4. Back button at root folder opens confirmation dialog instead of closing immediately
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.text('Exit CheatMusic?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(find.text('Exit CheatMusic?'), findsNothing);
+      expect(find.text('RootPrelude'), findsOneWidget);
+
+      // 5. Swap between all 4 alternative file menu UIs via the toolbar layout switcher
+      expect(settings.libraryViewStyle, LibraryViewStyle.cards);
+
+      for (final style in [
+        LibraryViewStyle.compact,
+        LibraryViewStyle.grid,
+        LibraryViewStyle.shelf,
+        LibraryViewStyle.cards,
+      ]) {
+        await tester.tap(find.byTooltip('Switch File Menu Layout'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(style.label));
+        await tester.pumpAndSettle();
+        expect(settings.libraryViewStyle, style);
+        expect(find.text('Chopin'), findsOneWidget);
+        expect(find.text('RootPrelude'), findsOneWidget);
+      }
+
+      // Verify Split Shelf shows explicit Folders & Scores section headers and persists across reload
+      await tester.tap(find.byTooltip('Switch File Menu Layout'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(LibraryViewStyle.shelf.label));
+      await tester.pumpAndSettle();
+      expect(find.text('Folders (1)'), findsOneWidget);
+      expect(find.text('Scores (2)'), findsOneWidget);
+
+      final reloaded = AppSettings();
+      await tester.runAsync(() => reloaded.load());
+      expect(reloaded.libraryViewStyle, LibraryViewStyle.shelf);
+    } finally {
+      await tester.runAsync(() => tempRoot.delete(recursive: true));
+    }
+  });
+
+  test(
+      'SequenceScoreFollower adapts history to local phrase uniqueness, tracks 8va passages, and suppresses bass harmonic echoes',
+      () {
+    ScoreBeatEvent beat(int idx, Set<int> midis) => ScoreBeatEvent(
+          index: idx,
+          segmentIndex: idx ~/ 12,
+          pageIndex: 0,
+          segmentFracX: (idx % 12) / 12.0,
+          nativeX: (idx % 12) * 100.0,
+          midiNotes: midis,
+          pitchClasses: midis.map((m) => m % 12).toSet(),
+          chromaTemplate: Float64List(12),
+        );
+    DetectedPlayedEvent hit(Set<int> midis) => DetectedPlayedEvent(
+          midiNotes: midis,
+          newMidiNotes: midis,
+          pitchClasses: midis.map((m) => m % 12).toSet(),
+          label: (midis.toList()..sort()).map(DetectedPlayedEvent.midiToName).join(' '),
+        );
+
+    // 1. Local phrase uniqueness: repetitive region vs unique region.
+    // Beats 0..15: same 4-beat motif [C4, E4, G4, E4] repeated 4 times (repetitive).
+    // Beats 16..27: highly distinct chromatic/wide chords (unique).
+    final mixedTimeline = <ScoreBeatEvent>[
+      for (var rep = 0; rep < 4; rep++) ...[
+        beat(rep * 4 + 0, {60}),
+        beat(rep * 4 + 1, {64}),
+        beat(rep * 4 + 2, {67}),
+        beat(rep * 4 + 3, {64}),
+      ],
+      beat(16, {49, 61, 75}),
+      beat(17, {54, 66, 78}),
+      beat(18, {51, 63, 79}),
+      beat(19, {58, 70, 82}),
+      beat(20, {46, 59, 73}),
+      beat(21, {53, 65, 81}),
+      beat(22, {47, 62, 74}),
+      beat(23, {56, 68, 84}),
+    ];
+    final uniqFollower = SequenceScoreFollower(mixedTimeline, initialIndex: 0);
+    // Repetitive motif beats have low local uniqueness; unique chord beats have high uniqueness.
+    expect(uniqFollower.localUniquenessAt(4), lessThan(0.35));
+    expect(uniqFollower.localUniquenessAt(10), lessThan(0.35));
+    expect(uniqFollower.localUniquenessAt(18), greaterThan(0.60));
+    expect(uniqFollower.localUniquenessAt(21), greaterThan(0.60));
+
+    // In the repetitive region, playing [C4, E4, G4] from beat 0 must stay on the first
+    // occurrence (beat 2) and never overshoot to repetition #2/#3 (beat 6 or 10).
+    var t = DateTime.utc(2026, 1, 1, 12, 0, 0);
+    for (final m in [60, 64, 67]) {
+      uniqFollower.processPlayedEvent(hit({m}), nowOverride: t);
+      t = t.add(const Duration(milliseconds: 450));
+    }
+    expect(uniqFollower.currentIndex, 2);
+
+    // If stalled at beat 2 and user jumps straight into the unique region (beats 18..20),
+    // the high-uniqueness fast path locks on quickly from current input!
+    for (final wrong in [40, 41, 42, 43]) {
+      uniqFollower.processPlayedEvent(hit({wrong}), nowOverride: t);
+      t = t.add(const Duration(milliseconds: 350));
+    }
+    expect(uniqFollower.currentIndex, 2); // still anchored during fumbles
+    for (var b = 18; b <= 20; b++) {
+      uniqFollower.processPlayedEvent(hit(mixedTimeline[b].midiNotes), nowOverride: t);
+      t = t.add(const Duration(milliseconds: 450));
+    }
+    expect(uniqFollower.currentIndex, 20);
+
+    // 2. Unmarked treble 8va (+12) passage detection & return to written octave.
+    final octTimeline = <ScoreBeatEvent>[
+      beat(0, {73}), // C#5
+      beat(1, {77}), // F5  -> played 8va as F6 (89)
+      beat(2, {80}), // G#5 -> played 8va as G#6 (92)
+      beat(3, {83}), // B5  -> played 8va as B6 (95)
+      beat(4, {85}), // C#6 -> played 8va as C#7 (97)
+      beat(5, {66}), // F#4 -> back to exact written octave
+      beat(6, {61}), // C#4 -> exact written octave
+    ];
+    final octFollower = SequenceScoreFollower(octTimeline, initialIndex: 0);
+    t = DateTime.utc(2026, 1, 1, 12, 5, 0);
+    octFollower.processPlayedEvent(hit({73}), nowOverride: t);
+    expect(octFollower.currentIndex, 0);
+    for (final m in [89, 92, 95, 97]) {
+      t = t.add(const Duration(milliseconds: 400));
+      octFollower.processPlayedEvent(hit({m}), nowOverride: t);
+    }
+    expect(octFollower.currentIndex, 4);
+    for (final m in [66, 61]) {
+      t = t.add(const Duration(milliseconds: 400));
+      octFollower.processPlayedEvent(hit({m}), nowOverride: t);
+    }
+    expect(octFollower.currentIndex, 6);
+
+    // 3. Acoustic bass harmonic hierarchy & <=115ms pure bass harmonic-echo suppression.
+    final g2Beat = beat(0, {43}); // G2 (octave-2 bass)
+    final g1Beat = beat(1, {31}); // G1 (sub-C2 bass)
+    final g3Hit = hit({55}); // G3: 2nd harmonic of G2, 4th harmonic of G1
+    final g2Hit = hit({43}); // G2: exact on G2, 2nd harmonic of G1
+    // Exact > sub-C2 2nd harmonic > octave-2 2nd harmonic (>=0.75, <0.95) > sub-C2 4th harmonic
+    expect(SequenceScoreFollower.eventSimilarity(g2Hit, g2Beat), greaterThan(2.0));
+    expect(SequenceScoreFollower.eventSimilarity(g2Hit, g1Beat), greaterThan(1.5));
+    final oct2Harm = SequenceScoreFollower.eventSimilarity(g3Hit, g2Beat);
+    final subC2Fourth = SequenceScoreFollower.eventSimilarity(g3Hit, g1Beat);
+    expect(oct2Harm, greaterThanOrEqualTo(0.75));
+    expect(oct2Harm, lessThan(0.95));
+    expect(oct2Harm, greaterThan(subC2Fourth));
+
+    // A <=115ms pure +12 harmonic echo (G#3=56 right after G#2=44) must NOT double-step!
+    final echoTimeline = <ScoreBeatEvent>[
+      beat(0, {44}), // G#2
+      beat(1, {56}), // G#3
+      beat(2, {44}), // G#2
+      beat(3, {37}), // C#2
+    ];
+    final echoFollower = SequenceScoreFollower(echoTimeline, initialIndex: 0);
+    t = DateTime.utc(2026, 1, 1, 12, 10, 0);
+    echoFollower.processPlayedEvent(hit({44}), nowOverride: t);
+    expect(echoFollower.currentIndex, 0);
+    // 60ms later: pure 2nd-harmonic echo G#3 (56) -> suppressed, stays on beat 0!
+    t = t.add(const Duration(milliseconds: 60));
+    final echoRes = echoFollower.processPlayedEvent(hit({56}), nowOverride: t);
+    expect(echoRes, isNull);
+    expect(echoFollower.currentIndex, 0);
+    // 400ms later: genuine G#3 strike -> advances cleanly to beat 1!
+    t = t.add(const Duration(milliseconds: 400));
+    echoFollower.processPlayedEvent(hit({56}), nowOverride: t);
+    expect(echoFollower.currentIndex, 1);
+
+    // 4. Shared recurring bass/pedal note must NOT wipe forward Viterbi progress.
+    final pedalTimeline = <ScoreBeatEvent>[
+      beat(0, {55, 60}), // G3 + C4 (initial beat)
+      beat(1, {62}), // D4
+      beat(2, {64}), // E4
+      beat(3, {55, 65}), // G3 + F4
+      beat(4, {69}), // A4
+      beat(5, {55, 71}), // G3 + B4
+      beat(6, {72}), // C5
+      beat(7, {74}), // D5
+      beat(8, {76}), // E5
+    ];
+    final pedalFollower = SequenceScoreFollower(pedalTimeline, initialIndex: 0);
+    t = DateTime.utc(2026, 1, 1, 12, 15, 0);
+    pedalFollower.processPlayedEvent(hit({55, 60}), nowOverride: t);
+    expect(pedalFollower.currentIndex, 0);
+    // Player skips ahead to beats 3..8 while recurring G3 (55) keeps appearing!
+    for (final playedSet in [
+      {55, 65}, // beat 3 (contains G3 which also matches stuck beat 0!)
+      {69}, // beat 4
+      {55, 71}, // beat 5 (contains G3 again!)
+      {72}, // beat 6
+      {74}, // beat 7
+      {76}, // beat 8
+    ]) {
+      t = t.add(const Duration(milliseconds: 400));
+      pedalFollower.processPlayedEvent(hit(playedSet), nowOverride: t);
+    }
+    expect(pedalFollower.currentIndex, 8);
   });
 }
 

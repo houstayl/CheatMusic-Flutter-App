@@ -6,7 +6,10 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/physics.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/fingering_annotation.dart';
+import '../models/hand_isolation.dart';
 import '../models/practice_section.dart';
+import '../rendering/fingering_painter.dart';
 import '../rendering/stave_strip_framing.dart';
 
 /// Camera state driving [_HorizontalStaveStripPainter] with zero widget rebuilds during scroll/zoom.
@@ -15,6 +18,8 @@ class _StripCamera extends ChangeNotifier {
   double scrollX = 0.0;
   double panY = 0.0;
   bool isDraggingCursor = false;
+  String? draggingFingeringId;
+  Offset? draggingFingeringFingerLocal;
 
   void update({required double zoom, required double scrollX, required double panY}) {
     if (this.zoom == zoom && this.scrollX == scrollX && this.panY == panY) return;
@@ -27,6 +32,13 @@ class _StripCamera extends ChangeNotifier {
   void setDraggingCursor(bool dragging) {
     if (isDraggingCursor == dragging) return;
     isDraggingCursor = dragging;
+    notifyListeners();
+  }
+
+  void setDraggingFingering(String? id, Offset? fingerLocal) {
+    if (draggingFingeringId == id && draggingFingeringFingerLocal == fingerLocal) return;
+    draggingFingeringId = id;
+    draggingFingeringFingerLocal = fingerLocal;
     notifyListeners();
   }
 }
@@ -57,7 +69,32 @@ class HorizontalStaveStripViewport extends StatefulWidget {
   final ValueChanged<bool> onInteractionChanged;
   final void Function(int segmentIndex, int pageIndex) onPositionChanged;
   final ValueChanged<int> onManualScrollToEvent;
+  final ValueChanged<int>? onCursorDragStart;
+  final ValueChanged<int>? onCursorDragUpdate;
+  final ValueChanged<int>? onCursorDragEnd;
   final StripPosition? initialPosition;
+  final HandIsolationMode handIsolationMode;
+  final List<FingeringAnnotation> fingerings;
+  final bool showFingerings;
+  final bool isFingeringMode;
+  final bool isFingeringEraserMode;
+  final double fingeringSizeScale;
+  final void Function(int pageIndex, double normX, double normY, double pagePxW, double pagePxH)?
+      onFingeringTap;
+  final void Function(
+    int pageIndex,
+    double normX,
+    double normY,
+    double pagePxW,
+    double pagePxH,
+    Offset globalPos,
+  )? onFingeringLongPressStart;
+  final ValueChanged<Offset>? onFingeringLongPressMove;
+  final ValueChanged<Offset>? onFingeringLongPressEnd;
+  final ValueChanged<String>? onFingeringDragStart;
+  final void Function(String id, int pageIndex, double normX, double normY)? onFingeringDragUpdate;
+  final ValueChanged<String>? onFingeringDragEnd;
+  final ValueChanged<String>? onFingeringDragCancel;
 
   const HorizontalStaveStripViewport({
     super.key,
@@ -83,7 +120,24 @@ class HorizontalStaveStripViewport extends StatefulWidget {
     required this.onInteractionChanged,
     required this.onPositionChanged,
     required this.onManualScrollToEvent,
+    this.onCursorDragStart,
+    this.onCursorDragUpdate,
+    this.onCursorDragEnd,
     this.initialPosition,
+    this.handIsolationMode = HandIsolationMode.both,
+    this.fingerings = const [],
+    this.showFingerings = true,
+    this.isFingeringMode = false,
+    this.isFingeringEraserMode = false,
+    this.fingeringSizeScale = 1.0,
+    this.onFingeringTap,
+    this.onFingeringLongPressStart,
+    this.onFingeringLongPressMove,
+    this.onFingeringLongPressEnd,
+    this.onFingeringDragStart,
+    this.onFingeringDragUpdate,
+    this.onFingeringDragEnd,
+    this.onFingeringDragCancel,
   });
 
   @override
@@ -96,6 +150,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   static const double _minZoom = 1.0;
   static const double _maxZoom = 4.0;
   static const double _playheadViewportFrac = 0.28;
+  static const double _fingeringDragLiftPx = 42.0;
 
   final _StripCamera _camera = _StripCamera();
 
@@ -109,6 +164,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   bool _interactionActive = false;
   bool _isDraggingCursor = false;
   int? _lastDraggedEventIndex;
+  String? _draggingFingeringId;
   Offset? _lastPointerDownLocalPos;
   Offset? _doubleTapPos;
 
@@ -122,7 +178,25 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   int _reportedSegIndex = 0;
 
   late final AnimationController _flingController;
-  AnimationController? _scrollAnimController;
+  late final AnimationController _scrollAnimController;
+  VoidCallback? _activeScrollAnimTick;
+
+  Map<int, List<ScoreBeatEvent>> _timelineBySegment = const {};
+  Map<int, List<FingeringAnnotation>> _fingeringsByPage = const {};
+
+  void _rebuildStripBuckets() {
+    final evMap = <int, List<ScoreBeatEvent>>{};
+    for (final ev in widget.timeline) {
+      evMap.putIfAbsent(ev.segmentIndex, () => []).add(ev);
+    }
+    _timelineBySegment = evMap;
+
+    final finMap = <int, List<FingeringAnnotation>>{};
+    for (final f in widget.fingerings) {
+      finMap.putIfAbsent(f.pageIndex, () => []).add(f);
+    }
+    _fingeringsByPage = finMap;
+  }
 
   void _setInteractionActive(bool active) {
     if (_interactionActive == active) return;
@@ -133,6 +207,11 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   @override
   void initState() {
     super.initState();
+    _rebuildStripBuckets();
+    _scrollAnimController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    );
     _flingController = AnimationController.unbounded(vsync: this)
       ..addListener(_onFlingTick)
       ..addStatusListener((status) {
@@ -149,6 +228,10 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     if (!identical(oldWidget.segments, widget.segments)) {
       _layoutSegments = null;
     }
+    if (!identical(oldWidget.timeline, widget.timeline) ||
+        !identical(oldWidget.fingerings, widget.fingerings)) {
+      _rebuildStripBuckets();
+    }
   }
 
   @override
@@ -158,7 +241,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       widget.onInteractionChanged(false);
     }
     _flingController.dispose();
-    _scrollAnimController?.dispose();
+    _scrollAnimController.dispose();
     _camera.dispose();
     super.dispose();
   }
@@ -171,7 +254,7 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       // so explicitly release the interaction lock to prevent color baking from stalling.
       _setInteractionActive(false);
     }
-    if (_scrollAnimController?.isAnimating == true) _scrollAnimController!.stop();
+    if (_scrollAnimController.isAnimating) _scrollAnimController.stop();
   }
 
   double _maxScrollX(double zoom) =>
@@ -504,29 +587,36 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     final startZoom = _camera.zoom;
     final startX = _camera.scrollX;
     final startY = _camera.panY;
-    _scrollAnimController?.dispose();
-    _scrollAnimController = AnimationController(vsync: this, duration: duration);
-    final curve = CurvedAnimation(parent: _scrollAnimController!, curve: Curves.easeOutCubic);
-    curve.addListener(() {
-      final t = curve.value;
+    _scrollAnimController.stop();
+    if (_activeScrollAnimTick != null) {
+      _scrollAnimController.removeListener(_activeScrollAnimTick!);
+    }
+    _scrollAnimController.duration = duration;
+    _activeScrollAnimTick = () {
+      final t = Curves.easeOutCubic.transform(_scrollAnimController.value);
       _camera.update(
         zoom: ui.lerpDouble(startZoom, targetZoom, t)!,
         scrollX: ui.lerpDouble(startX, targetScrollX, t)!,
         panY: ui.lerpDouble(startY, targetPanY, t)!,
       );
       _updateVisibleSegmentReport();
-    });
-    _scrollAnimController!.forward();
+    };
+    _scrollAnimController.addListener(_activeScrollAnimTick!);
+    _scrollAnimController.forward(from: 0.0);
   }
 
   void _onFlingTick() {
     final z = _camera.zoom;
     final maxX = _maxScrollX(z);
-    final nextX = _flingController.value.clamp(0.0, maxX);
+    final rawX = _flingController.value;
+    final loopBounds = widget.isPickingPoint ? null : _activeLoopScrollBounds(z);
+    final minX = loopBounds != null ? loopBounds.$1 : 0.0;
+    final effectiveMaxX = loopBounds != null ? math.max(minX, loopBounds.$2) : maxX;
+    final nextX = rawX.clamp(minX, effectiveMaxX);
 
-    if (!widget.isPickingPoint && _flingMovingForward) {
-      final loopBounds = _activeLoopScrollBounds(z);
-      if (loopBounds != null && nextX >= loopBounds.$2 - 0.5) {
+    if (loopBounds != null && _flingMovingForward) {
+      final hasScrollableSpan = loopBounds.$2 > loopBounds.$1 + 2.0;
+      if (hasScrollableSpan && nextX >= loopBounds.$2 - 0.5) {
         _flingController.stop();
         _wrapToSectionStart();
         return;
@@ -535,8 +625,9 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
 
     _camera.update(zoom: z, scrollX: nextX, panY: _camera.panY);
     _updateVisibleSegmentReport();
-    if ((_flingController.value <= 0 && nextX == 0) ||
-        (_flingController.value >= maxX && nextX == maxX)) {
+    final vel = _flingController.velocity;
+    if (_flingController.isAnimating &&
+        ((rawX <= minX && vel <= 0) || (rawX >= effectiveMaxX && vel >= 0))) {
       _flingController.stop();
       _setInteractionActive(false);
       _syncManualEventReport();
@@ -568,23 +659,116 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     widget.onManualScrollToEvent(findClosestEventAtPlayhead());
   }
 
+  (int, double, double, double, double)? _resolveFingeringPoint(Offset localPos) {
+    if (_segLefts.isEmpty) return null;
+    final z = _camera.zoom;
+    final docX = (_camera.scrollX + localPos.dx) / z;
+    final docY = (_camera.panY + localPos.dy) / z;
+    int segIdx = -1;
+    for (var i = 0; i < _segLefts.length; i++) {
+      if (docX >= _segLefts[i] && docX <= _segLefts[i] + _segWidths[i]) {
+        segIdx = i;
+        break;
+      }
+    }
+    if (segIdx < 0 || segIdx >= widget.segments.length) return null;
+    final seg = widget.segments[segIdx];
+    final localFracX = ((docX - _segLefts[segIdx]) / math.max(1.0, _segWidths[segIdx])).clamp(0.0, 1.0);
+    final localFracY = ((docY - _segTops[segIdx]) / math.max(1.0, _segHeights[segIdx])).clamp(0.0, 1.0);
+    final nativeX = seg.leftX + localFracX * seg.cropWidth;
+    final nativeY = seg.cropTopY + localFracY * seg.cropHeight;
+    final normX = (nativeX / math.max(1.0, seg.pageWidth)).clamp(0.0, 1.0);
+    final normY = (nativeY / math.max(1.0, seg.pageHeight)).clamp(0.0, 1.0);
+    final pagePxW = (_segWidths[segIdx] * z) * (seg.pageWidth / math.max(1.0, seg.cropWidth));
+    final pagePxH = (_segHeights[segIdx] * z) * (seg.pageHeight / math.max(1.0, seg.cropHeight));
+    return (seg.pageIndex, normX, normY, pagePxW, pagePxH);
+  }
+
+  FingeringAnnotation? _hitTestFingeringAtScreenPos(Offset localPos, {double radiusPx = 24.0}) {
+    if (!widget.showFingerings || widget.fingerings.isEmpty) return null;
+    final resolved = _resolveFingeringPoint(localPos);
+    if (resolved == null) return null;
+    final (pageIdx, normX, normY, pagePxW, pagePxH) = resolved;
+    final pageFins = _fingeringsByPage[pageIdx];
+    if (pageFins == null || pageFins.isEmpty) return null;
+    FingeringAnnotation? best;
+    double bestDist = double.infinity;
+    for (final f in pageFins) {
+      final dx = (f.normX - normX) * pagePxW;
+      final dy = (f.normY - normY) * pagePxH;
+      final d = math.sqrt(dx * dx + dy * dy);
+      if (d <= radiusPx && d < bestDist) {
+        bestDist = d;
+        best = f;
+      }
+    }
+    return best;
+  }
+
+  void _onFingeringLongPressStart(LongPressStartDetails details) {
+    if (!widget.isFingeringMode || widget.onFingeringLongPressStart == null) return;
+    final resolved = _resolveFingeringPoint(details.localPosition);
+    if (resolved == null) return;
+    widget.onFingeringLongPressStart!(
+      resolved.$1,
+      resolved.$2,
+      resolved.$3,
+      resolved.$4,
+      resolved.$5,
+      details.globalPosition,
+    );
+  }
+
   void _onScaleStart(ScaleStartDetails details) {
     _stopAnimations();
     _setInteractionActive(true);
 
     final downPos = _lastPointerDownLocalPos;
+    if (widget.isFingeringMode &&
+        !widget.isFingeringEraserMode &&
+        details.pointerCount == 1 &&
+        widget.onFingeringDragUpdate != null) {
+      final grabbed = (downPos != null ? _hitTestFingeringAtScreenPos(downPos) : null) ??
+          _hitTestFingeringAtScreenPos(details.localFocalPoint);
+      if (grabbed != null) {
+        _draggingFingeringId = grabbed.id;
+        _isDraggingCursor = false;
+        _wasPinching = false;
+        _camera.setDraggingFingering(grabbed.id, details.localFocalPoint);
+        widget.onFingeringDragStart?.call(grabbed.id);
+        final lifted = Offset(
+          details.localFocalPoint.dx,
+          details.localFocalPoint.dy - _fingeringDragLiftPx,
+        );
+        final resolved =
+            _resolveFingeringPoint(lifted) ?? _resolveFingeringPoint(details.localFocalPoint);
+        if (resolved != null) {
+          widget.onFingeringDragUpdate!(grabbed.id, resolved.$1, resolved.$2, resolved.$3);
+        }
+        return;
+      }
+    }
+
     if (details.pointerCount == 1 &&
         ((downPos != null && _hitTestsCursor(downPos)) ||
             _hitTestsCursor(details.localFocalPoint))) {
       _isDraggingCursor = true;
       _wasPinching = false;
-      _lastDraggedEventIndex = widget.activeEventIndex;
+      final startIdx = widget.activeEventIndex;
+      _lastDraggedEventIndex = startIdx;
       _camera.setDraggingCursor(true);
+      if (startIdx != null) {
+        widget.onCursorDragStart?.call(startIdx);
+      }
       final docX = (_camera.scrollX + details.localFocalPoint.dx) / _camera.zoom;
       final bestIdx = _findClosestEventAtDocX(docX);
       if (bestIdx != _lastDraggedEventIndex) {
         _lastDraggedEventIndex = bestIdx;
-        widget.onManualScrollToEvent(bestIdx);
+        if (widget.onCursorDragUpdate != null) {
+          widget.onCursorDragUpdate!(bestIdx);
+        } else {
+          widget.onManualScrollToEvent(bestIdx);
+        }
       }
       return;
     }
@@ -600,11 +784,41 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   }
 
   void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (_draggingFingeringId != null) {
+      final dragId = _draggingFingeringId!;
+      if (details.pointerCount >= 2) {
+        _draggingFingeringId = null;
+        _camera.setDraggingFingering(null, null);
+        widget.onFingeringDragCancel?.call(dragId);
+        _gestureStartZoom = _camera.zoom;
+        _gestureStartScrollX = _camera.scrollX;
+        _wasPinching = true;
+        _gestureDocAnchorX = (_camera.scrollX + details.localFocalPoint.dx) / _camera.zoom;
+        _gestureDocAnchorY = (_camera.panY + details.localFocalPoint.dy) / _camera.zoom;
+        return;
+      }
+      _camera.setDraggingFingering(dragId, details.localFocalPoint);
+      final lifted = Offset(
+        details.localFocalPoint.dx,
+        details.localFocalPoint.dy - _fingeringDragLiftPx,
+      );
+      final resolved =
+          _resolveFingeringPoint(lifted) ?? _resolveFingeringPoint(details.localFocalPoint);
+      if (resolved != null) {
+        widget.onFingeringDragUpdate?.call(dragId, resolved.$1, resolved.$2, resolved.$3);
+      }
+      return;
+    }
+
     if (_isDraggingCursor) {
       if (details.pointerCount >= 2) {
+        final finalIdx = _lastDraggedEventIndex ?? widget.activeEventIndex;
         _isDraggingCursor = false;
         _lastDraggedEventIndex = null;
         _camera.setDraggingCursor(false);
+        if (finalIdx != null) {
+          widget.onCursorDragEnd?.call(finalIdx);
+        }
         _gestureStartZoom = _camera.zoom;
         _gestureStartScrollX = _camera.scrollX;
         _wasPinching = true;
@@ -616,7 +830,11 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       final bestIdx = _findClosestEventAtDocX(docX);
       if (bestIdx != _lastDraggedEventIndex) {
         _lastDraggedEventIndex = bestIdx;
-        widget.onManualScrollToEvent(bestIdx);
+        if (widget.onCursorDragUpdate != null) {
+          widget.onCursorDragUpdate!(bestIdx);
+        } else {
+          widget.onManualScrollToEvent(bestIdx);
+        }
       }
       return;
     }
@@ -653,11 +871,27 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
   }
 
   void _onScaleEnd(ScaleEndDetails details) {
+    if (_draggingFingeringId != null) {
+      final dragId = _draggingFingeringId!;
+      _draggingFingeringId = null;
+      _camera.setDraggingFingering(null, null);
+      _setInteractionActive(false);
+      if (details.pointerCount > 0) {
+        widget.onFingeringDragCancel?.call(dragId);
+      } else {
+        widget.onFingeringDragEnd?.call(dragId);
+      }
+      return;
+    }
     if (_isDraggingCursor) {
+      final finalIdx = _lastDraggedEventIndex ?? widget.activeEventIndex;
       _isDraggingCursor = false;
       _lastDraggedEventIndex = null;
       _camera.setDraggingCursor(false);
       _setInteractionActive(false);
+      if (finalIdx != null) {
+        widget.onCursorDragEnd?.call(finalIdx);
+      }
       return;
     }
     if (_wasPinching) {
@@ -669,9 +903,11 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     final vx = details.velocity.pixelsPerSecond.dx;
     final loopBounds = widget.isPickingPoint ? null : _activeLoopScrollBounds(_camera.zoom);
     if (loopBounds != null) {
+      final collapsedAtStart = loopBounds.$2 <= loopBounds.$1 + 2.0;
       final atOrPastEnd = _camera.scrollX >= loopBounds.$2 - 1.5;
-      final swipedForward = vx < -80;
-      if (atOrPastEnd && (_draggedForward || swipedForward)) {
+      final swipedForward = collapsedAtStart ? (vx < -240) : (vx < -80);
+      final draggedFarEnough = !collapsedAtStart && _draggedForward;
+      if (atOrPastEnd && (draggedFarEnough || swipedForward)) {
         _wrapToSectionStart();
         return;
       }
@@ -701,7 +937,10 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
     final docY = (_camera.panY + tap.dy) / startZoom;
 
     final targetZoom = startZoom > 1.25 ? 1.0 : 2.0;
-    final targetX = (docX * targetZoom - tap.dx).clamp(0.0, _maxScrollX(targetZoom));
+    final loopBounds = _activeLoopScrollBounds(targetZoom);
+    final minX = loopBounds != null ? loopBounds.$1 : 0.0;
+    final maxX = loopBounds != null ? math.max(minX, loopBounds.$2) : _maxScrollX(targetZoom);
+    final targetX = (docX * targetZoom - tap.dx).clamp(minX, maxX);
     final targetY = (docY * targetZoom - tap.dy).clamp(0.0, _maxPanY(targetZoom));
     _animateCameraTo(targetZoom: targetZoom, targetScrollX: targetX, targetPanY: targetY);
   }
@@ -712,6 +951,13 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
       final pos = _stripPositionForDocX(docX);
       widget.onStripPointPicked!(pos);
       return;
+    }
+    if (widget.isFingeringMode && widget.onFingeringTap != null && _segLefts.isNotEmpty) {
+      final resolved = _resolveFingeringPoint(details.localPosition);
+      if (resolved != null) {
+        widget.onFingeringTap!(resolved.$1, resolved.$2, resolved.$3, resolved.$4, resolved.$5);
+        return;
+      }
     }
     widget.onCenterTap();
   }
@@ -734,11 +980,16 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
                   ? event.scrollDelta.dx
                   : event.scrollDelta.dy;
               final loopBounds = widget.isPickingPoint ? null : _activeLoopScrollBounds(z);
-              if (loopBounds != null && delta > 0 && _camera.scrollX + delta >= loopBounds.$2 - 0.5) {
+              if (loopBounds != null &&
+                  delta > 0 &&
+                  loopBounds.$2 > loopBounds.$1 + 2.0 &&
+                  _camera.scrollX + delta >= loopBounds.$2 - 0.5) {
                 _wrapToSectionStart();
                 return;
               }
-              final nextX = (_camera.scrollX + delta).clamp(0.0, _maxScrollX(z));
+              final minX = loopBounds != null ? loopBounds.$1 : 0.0;
+              final maxX = loopBounds != null ? math.max(minX, loopBounds.$2) : _maxScrollX(z);
+              final nextX = (_camera.scrollX + delta).clamp(minX, maxX);
               _camera.update(zoom: z, scrollX: nextX, panY: _camera.panY);
               _updateVisibleSegmentReport();
               _syncManualEventReport();
@@ -749,6 +1000,13 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
             onTapUp: _handleTapUp,
             onDoubleTapDown: (d) => _doubleTapPos = d.localPosition,
             onDoubleTap: _onDoubleTap,
+            onLongPressStart: widget.isFingeringMode ? _onFingeringLongPressStart : null,
+            onLongPressMoveUpdate: widget.isFingeringMode
+                ? (d) => widget.onFingeringLongPressMove?.call(d.globalPosition)
+                : null,
+            onLongPressEnd: widget.isFingeringMode
+                ? (d) => widget.onFingeringLongPressEnd?.call(d.globalPosition)
+                : null,
             onScaleStart: _onScaleStart,
             onScaleUpdate: _onScaleUpdate,
             onScaleEnd: _onScaleEnd,
@@ -762,6 +1020,8 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
                   imageVersion: widget.imageVersion,
                   segments: widget.segments,
                   timeline: widget.timeline,
+                  timelineBySegment: _timelineBySegment,
+                  fingeringsByPage: _fingeringsByPage,
                   activeEventIndex: widget.activeEventIndex,
                   playheadPosition: widget.playheadPosition,
                   showPlayedNoteBoxes: widget.showPlayedNoteBoxes,
@@ -778,6 +1038,12 @@ class HorizontalStaveStripViewportState extends State<HorizontalStaveStripViewpo
                   segHeights: _segHeights,
                   imageForPage: widget.imageForPage,
                   requestPage: widget.requestPage,
+                  handIsolationMode: widget.handIsolationMode,
+                  fingerings: widget.fingerings,
+                  showFingerings: widget.showFingerings,
+                  isFingeringMode: widget.isFingeringMode,
+                  isFingeringEraserMode: widget.isFingeringEraserMode,
+                  fingeringSizeScale: widget.fingeringSizeScale,
                 ),
               ),
             ),
@@ -793,6 +1059,8 @@ class _HorizontalStaveStripPainter extends CustomPainter {
   final ValueListenable<int> imageVersion;
   final List<StaveStripSegment> segments;
   final List<ScoreBeatEvent> timeline;
+  final Map<int, List<ScoreBeatEvent>> timelineBySegment;
+  final Map<int, List<FingeringAnnotation>> fingeringsByPage;
   final int? activeEventIndex;
   final StripPosition? playheadPosition;
   final bool showPlayedNoteBoxes;
@@ -809,6 +1077,12 @@ class _HorizontalStaveStripPainter extends CustomPainter {
   final List<double> segHeights;
   final ui.Image? Function(int pageIndex) imageForPage;
   final void Function(int pageIndex) requestPage;
+  final HandIsolationMode handIsolationMode;
+  final List<FingeringAnnotation> fingerings;
+  final bool showFingerings;
+  final bool isFingeringMode;
+  final bool isFingeringEraserMode;
+  final double fingeringSizeScale;
 
   static final Paint _imgPaint = Paint()..filterQuality = FilterQuality.low;
   static final Paint _placeholderPaint = Paint()..color = const Color(0xFF1F2329);
@@ -847,6 +1121,7 @@ class _HorizontalStaveStripPainter extends CustomPainter {
 
   // Practice section dim mask & start/end brackets.
   static final Paint _sectionDimPaint = Paint()..color = const Color(0x52000000);
+  static final Paint _handDimPaint = Paint()..color = const Color(0x46101520);
   static final Paint _sectionStartPaint = Paint()
     ..color = const Color(0xCC00E676)
     ..strokeWidth = 2.0
@@ -861,6 +1136,8 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     required this.imageVersion,
     required this.segments,
     required this.timeline,
+    required this.timelineBySegment,
+    required this.fingeringsByPage,
     required this.activeEventIndex,
     required this.playheadPosition,
     required this.showPlayedNoteBoxes,
@@ -877,6 +1154,12 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     required this.segHeights,
     required this.imageForPage,
     required this.requestPage,
+    required this.handIsolationMode,
+    required this.fingerings,
+    required this.showFingerings,
+    required this.isFingeringMode,
+    this.isFingeringEraserMode = false,
+    this.fingeringSizeScale = 1.0,
   }) : super(repaint: Listenable.merge([camera, imageVersion]));
 
   double? _screenXForPosition(StripPosition pos, double zoom, double scrollX) {
@@ -945,6 +1228,61 @@ class _HorizontalStaveStripPainter extends CustomPainter {
         canvas.drawImageRect(img, src, dst, _imgPaint);
       }
 
+      // Dim inactive half of grand staff when Hand Isolation is active.
+      if (handIsolationMode != HandIsolationMode.both && seg.grandStaffSplitY != null) {
+        final splitFrac =
+            ((seg.grandStaffSplitY! - seg.cropTopY) / seg.cropHeight).clamp(0.0, 1.0);
+        final splitScreenY = top + splitFrac * height;
+        if (handIsolationMode == HandIsolationMode.rightHand) {
+          canvas.drawRect(
+            Rect.fromLTRB(left, splitScreenY, left + width, top + height),
+            _handDimPaint,
+          );
+        } else if (handIsolationMode == HandIsolationMode.leftHand) {
+          canvas.drawRect(
+            Rect.fromLTRB(left, top, left + width, splitScreenY),
+            _handDimPaint,
+          );
+        }
+      }
+
+      // Draw external fingering markings falling inside this stave segment.
+      if (showFingerings) {
+        final pageFins = fingeringsByPage[seg.pageIndex];
+        if (pageFins != null && pageFins.isNotEmpty) {
+          final sx = width / seg.cropWidth;
+          final sy = height / seg.cropHeight;
+          final fontSize = (height * 0.068).clamp(11.0, 26.0);
+          canvas.save();
+          canvas.clipRect(dst);
+          for (final f in pageFins) {
+            final nx = f.normX * seg.pageWidth;
+            final ny = f.normY * seg.pageHeight;
+            if (nx < seg.leftX || nx > seg.rightX || ny < seg.cropTopY || ny > seg.cropBottomY) {
+              continue;
+            }
+            final screenPt = Offset(
+              left + (nx - seg.leftX) * sx,
+              top + (ny - seg.cropTopY) * sy,
+            );
+            if (screenPt.dx < -30 || screenPt.dx > size.width + 30) continue;
+            final isDragging = camera.draggingFingeringId == f.id;
+            FingeringOverlayRenderer.paintFingering(
+              canvas,
+              screenCenter: screenPt,
+              annotation: f,
+              fontSize: fontSize,
+              sizeScale: fingeringSizeScale,
+              highlightEditable: isFingeringMode,
+              isEraserMode: isFingeringEraserMode,
+              isDragging: isDragging,
+              dragAnchorScreen: isDragging ? camera.draggingFingeringFingerLocal : null,
+            );
+          }
+          canvas.restore();
+        }
+      }
+
       // Draw subtle seam divider between appended staves (highlighted on page breaks).
       if (i > 0) {
         final isNewPage = seg.pageIndex != segments[i - 1].pageIndex;
@@ -1003,44 +1341,53 @@ class _HorizontalStaveStripPainter extends CustomPainter {
     }
 
     // Draw boxes around already-played (green), current (cyan), and skipped (amber) notes.
+    // Iterates only visible segments, clips once per segment, and includes unmatched current notes.
     if (showPlayedNoteBoxes &&
-        (matchedEventIndices.isNotEmpty || skippedEventIndices.isNotEmpty)) {
-      for (final ev in timeline) {
-        final isMatched = matchedEventIndices.contains(ev.index);
-        final isSkipped = !isMatched && skippedEventIndices.contains(ev.index);
-        if (!isMatched && !isSkipped) continue;
-
-        final sIdx = ev.segmentIndex;
-        if (sIdx < 0 || sIdx >= n) continue;
+        (activeEventIndex != null ||
+            matchedEventIndices.isNotEmpty ||
+            skippedEventIndices.isNotEmpty)) {
+      final viewportRect = Offset.zero & size;
+      for (var sIdx = lo; sIdx < n; sIdx++) {
         final left = segLefts[sIdx] * zoom - scrollX;
+        if (left > size.width) break;
         final width = segWidths[sIdx] * zoom;
-        if (left > size.width || left + width < 0) continue;
+        if (left + width < 0) continue;
+
+        final segEvents = timelineBySegment[sIdx];
+        if (segEvents == null || segEvents.isEmpty) continue;
 
         final top = segTops[sIdx] * zoom - panY;
         final height = segHeights[sIdx] * zoom;
         final seg = segments[sIdx];
         final sx = width / seg.cropWidth;
         final sy = height / seg.cropHeight;
-        final isCurrent = activeEventIndex != null && ev.index == activeEventIndex;
-
-        final strokePaint = isCurrent
-            ? _currentStrokePaint
-            : isMatched
-                ? _playedStrokePaint
-                : _skippedStrokePaint;
 
         canvas.save();
         canvas.clipRect(Rect.fromLTWH(left, top, width, height));
-        for (final note in ev.notes) {
-          final r = note.rect;
-          final box = Rect.fromLTRB(
-            left + (r.left - seg.leftX) * sx,
-            top + (r.top - seg.cropTopY) * sy,
-            left + (r.right - seg.leftX) * sx,
-            top + (r.bottom - seg.cropTopY) * sy,
-          ).inflate(2.5);
-          final rrect = RRect.fromRectAndRadius(box, const Radius.circular(3));
-          canvas.drawRRect(rrect, strokePaint);
+        for (final ev in segEvents) {
+          final isCurrent = activeEventIndex != null && ev.index == activeEventIndex;
+          final isMatched = matchedEventIndices.contains(ev.index);
+          final isSkipped = !isMatched && skippedEventIndices.contains(ev.index);
+          if (!isCurrent && !isMatched && !isSkipped) continue;
+
+          final strokePaint = isCurrent
+              ? _currentStrokePaint
+              : isMatched
+                  ? _playedStrokePaint
+                  : _skippedStrokePaint;
+
+          for (final note in ev.notes) {
+            final r = note.rect;
+            final box = Rect.fromLTRB(
+              left + (r.left - seg.leftX) * sx,
+              top + (r.top - seg.cropTopY) * sy,
+              left + (r.right - seg.leftX) * sx,
+              top + (r.bottom - seg.cropTopY) * sy,
+            ).inflate(2.5);
+            if (!box.overlaps(viewportRect)) continue;
+            final rrect = RRect.fromRectAndRadius(box, const Radius.circular(3));
+            canvas.drawRRect(rrect, strokePaint);
+          }
         }
         canvas.restore();
       }
@@ -1107,22 +1454,27 @@ class _HorizontalStaveStripPainter extends CustomPainter {
               ),
               textDirection: TextDirection.ltr,
               maxLines: 1,
-            )..layout();
-            const padH = 8.0;
-            const padV = 4.0;
-            final pillW = tp.width + padH * 2;
-            final pillH = tp.height + padV * 2;
-            final pillLeft = (evScreenX - pillW / 2)
-                .clamp(8.0, math.max(8.0, size.width - pillW - 8.0))
-                .toDouble();
-            final pillTop = (top + 10.0)
-                .clamp(8.0, math.max(8.0, size.height - pillH - 8.0))
-                .toDouble();
-            final pillRect = Rect.fromLTWH(pillLeft, pillTop, pillW, pillH);
-            final pillRRect = RRect.fromRectAndRadius(pillRect, const Radius.circular(10));
-            canvas.drawRRect(pillRRect, _detectedPillFillPaint);
-            canvas.drawRRect(pillRRect, _detectedPillBorderPaint);
-            tp.paint(canvas, Offset(pillLeft + padH, pillTop + padV));
+            );
+            try {
+              tp.layout();
+              const padH = 8.0;
+              const padV = 4.0;
+              final pillW = tp.width + padH * 2;
+              final pillH = tp.height + padV * 2;
+              final pillLeft = (evScreenX - pillW / 2)
+                  .clamp(8.0, math.max(8.0, size.width - pillW - 8.0))
+                  .toDouble();
+              final pillTop = (top + 10.0)
+                  .clamp(8.0, math.max(8.0, size.height - pillH - 8.0))
+                  .toDouble();
+              final pillRect = Rect.fromLTWH(pillLeft, pillTop, pillW, pillH);
+              final pillRRect = RRect.fromRectAndRadius(pillRect, const Radius.circular(10));
+              canvas.drawRRect(pillRRect, _detectedPillFillPaint);
+              canvas.drawRRect(pillRRect, _detectedPillBorderPaint);
+              tp.paint(canvas, Offset(pillLeft + padH, pillTop + padV));
+            } finally {
+              tp.dispose();
+            }
           }
         }
       }
@@ -1132,16 +1484,23 @@ class _HorizontalStaveStripPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _HorizontalStaveStripPainter oldDelegate) {
     return !identical(oldDelegate.segments, segments) ||
+        !identical(oldDelegate.timeline, timeline) ||
         oldDelegate.activeEventIndex != activeEventIndex ||
         oldDelegate.playheadPosition != playheadPosition ||
         oldDelegate.showPlayedNoteBoxes != showPlayedNoteBoxes ||
         oldDelegate.showPlayheadCursor != showPlayheadCursor ||
         oldDelegate.showCursorDetectedNotes != showCursorDetectedNotes ||
         oldDelegate.detectedNotesLabel != detectedNotesLabel ||
-        oldDelegate.matchedEventIndices.length != matchedEventIndices.length ||
-        oldDelegate.skippedEventIndices.length != skippedEventIndices.length ||
+        !setEquals(oldDelegate.matchedEventIndices, matchedEventIndices) ||
+        !setEquals(oldDelegate.skippedEventIndices, skippedEventIndices) ||
         oldDelegate.activeSection != activeSection ||
         oldDelegate.pickingStartAnchor != pickingStartAnchor ||
+        oldDelegate.handIsolationMode != handIsolationMode ||
+        !identical(oldDelegate.fingerings, fingerings) ||
+        oldDelegate.showFingerings != showFingerings ||
+        oldDelegate.isFingeringMode != isFingeringMode ||
+        oldDelegate.isFingeringEraserMode != isFingeringEraserMode ||
+        oldDelegate.fingeringSizeScale != fingeringSizeScale ||
         !identical(oldDelegate.segLefts, segLefts);
   }
 }

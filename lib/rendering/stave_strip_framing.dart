@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui';
 
 import '../models/cmusic_models.dart';
+import '../models/hand_isolation.dart';
 import 'barline_framing.dart';
 
 /// A single stave/system slice extracted from a `.cmusic` page for continuous
@@ -21,6 +22,9 @@ class StaveStripSegment {
   final double pageWidth;
   final double pageHeight;
 
+  /// Optional native-page Y coordinate dividing upper (RH) and lower (LH) staffs of a grand staff.
+  final double? grandStaffSplitY;
+
   const StaveStripSegment({
     required this.globalIndex,
     required this.pageIndex,
@@ -34,6 +38,7 @@ class StaveStripSegment {
     required this.cropBottomY,
     required this.pageWidth,
     required this.pageHeight,
+    this.grandStaffSplitY,
   });
 
   double get coreHeight => math.max(1.0, coreBottomY - coreTopY);
@@ -74,6 +79,12 @@ class ScoreBeatEvent {
   /// Original annotated notes belonging to this beat/chord (used to draw played-note boxes).
   final List<CmusicNote> notes;
 
+  /// Exact MIDI notes assigned to the right hand (upper staff / treble).
+  final Set<int> rightHandMidiNotes;
+
+  /// Exact MIDI notes assigned to the left hand (lower staff / bass).
+  final Set<int> leftHandMidiNotes;
+
   const ScoreBeatEvent({
     required this.index,
     required this.segmentIndex,
@@ -84,6 +95,8 @@ class ScoreBeatEvent {
     required this.pitchClasses,
     required this.chromaTemplate,
     this.notes = const [],
+    this.rightHandMidiNotes = const {},
+    this.leftHandMidiNotes = const {},
   });
 }
 
@@ -154,7 +167,7 @@ class _FiveLineStaff {
   _StaffClefKind clefAtX(double x) {
     _StaffClefKind active = defaultClef;
     for (final c in clefs) {
-      if (c.$1 <= x + lineSpace) {
+      if (c.$1 <= x) {
         active = c.$2;
       } else {
         break;
@@ -223,6 +236,48 @@ class StaveStripFraming {
     }
   }
 
+  /// Detect whether [doc] predominantly uses flats (`true`) or sharps (`false`) by counting
+  /// annotated note & symbol accidentals (with key-title fallback when no accidentals exist).
+  static bool piecePrefersFlats(CmusicDocument doc) {
+    int sharpCount = 0;
+    int flatCount = 0;
+    for (final page in doc.pages) {
+      for (final note in page.notes ?? const <CmusicNote>[]) {
+        final acc = note.accidental.trim().toLowerCase();
+        if (acc == 'flat' || acc == 'double_flat') {
+          flatCount++;
+        } else if (acc == 'sharp' || acc == 'double_sharp') {
+          sharpCount++;
+        }
+      }
+      for (final accFeat in page.accidentals ?? const <CmusicFeature>[]) {
+        final t = accFeat.accidental.isNotEmpty
+            ? accFeat.accidental.trim().toLowerCase()
+            : accFeat.type.trim().toLowerCase();
+        if (t.contains('flat')) {
+          flatCount++;
+        } else if (t.contains('sharp')) {
+          sharpCount++;
+        }
+      }
+    }
+    if (flatCount != sharpCount) {
+      return flatCount > sharpCount;
+    }
+    final name = doc.fileName.toLowerCase();
+    if (name.contains('♭') ||
+        name.contains('-flat') ||
+        name.contains(' flat') ||
+        name.contains('f major') ||
+        name.contains('d minor') ||
+        name.contains('g minor') ||
+        name.contains('c minor') ||
+        name.contains('f minor')) {
+      return true;
+    }
+    return false;
+  }
+
   /// Convert a CheatMusic note letter (`a`–`g`) + accidental into a pitch class `0..11`
   /// (`0 = C, 1 = C#, ..., 11 = B`), or `null` if unlabeled.
   static int? pitchClassForNote(String letter, String accidental) {
@@ -278,12 +333,21 @@ class StaveStripFraming {
     required int pageIndex,
     required int startingGlobalIndex,
     double verticalPaddingFraction = 0.35,
+    bool trimHorizontalWhitespace = true,
     double? imageWidth,
     double? imageHeight,
   }) {
     final w = imageWidth ?? (page.width > 0 ? page.width.toDouble() : 1654.0);
     final h = imageHeight ?? (page.height > 0 ? page.height.toDouble() : 2339.0);
-    final hBounds = MusicHorizontalBounds.fromPage(page, imageWidth: w, imageHeight: h);
+    final hBounds = trimHorizontalWhitespace
+        ? MusicHorizontalBounds.fromPage(page, imageWidth: w, imageHeight: h)
+        : MusicHorizontalBounds(
+            left: 0.0,
+            right: w,
+            pageWidth: w,
+            pageHeight: h,
+            isTight: false,
+          );
     final padFrac = verticalPaddingFraction.clamp(0.0, 1.5);
 
     List<_RowCluster> rows = _clusterFromBarlines(page, h);
@@ -310,10 +374,12 @@ class StaveStripFraming {
       ];
     }
 
-    // Refine horizontal bounds per row using clefs, notes, and staff lines on that row
-    // so short final systems don't leave huge blank gaps when appended horizontally.
-    final rowMinX = List<double>.generate(rows.length, (i) => rows[i].minX);
-    final rowMaxX = List<double>.generate(rows.length, (i) => rows[i].maxX);
+    // Compute horizontal feature bounds per row strictly from actual music features
+    // (barlines, clefs, notes, accidentals). Intentionally exclude `staffLines` because
+    // detected staff-line bounding boxes span the entire page width (0..w-1) including
+    // blank left/right margins, which would leave huge whitespace gaps between staves.
+    final rowMinX = List<double>.filled(rows.length, double.infinity);
+    final rowMaxX = List<double>.filled(rows.length, double.negativeInfinity);
 
     void expandRowX(Rect r, double cy) {
       int best = 0;
@@ -332,6 +398,9 @@ class StaveStripFraming {
       }
     }
 
+    for (final b in page.barlines ?? const <CmusicFeature>[]) {
+      expandRowX(b.rect, b.center.y);
+    }
     for (final c in page.trebleClefs ?? const <CmusicFeature>[]) {
       expandRowX(c.rect, c.center.y);
     }
@@ -344,33 +413,42 @@ class StaveStripFraming {
     for (final a in page.accidentals ?? const <CmusicFeature>[]) {
       expandRowX(a.rect, a.center.y);
     }
-    for (final s in page.staffLines ?? const <CmusicStaffLine>[]) {
-      final r = Rect.fromLTRB(
-        math.min(s.topleft.x, s.bottomright.x),
-        math.min(s.topleft.y, s.bottomright.y),
-        math.max(s.topleft.x, s.bottomright.x),
-        math.max(s.topleft.y, s.bottomright.y),
-      );
-      expandRowX(r, s.center.y);
-    }
 
-    final sideMargin = w * 0.015;
+    final sideMargin = w * 0.010;
+    final pageStaffs = _extractFiveLineStaffs(
+      page,
+      interpretTrebleAsAlto: false,
+      interpretBassAsTenor: false,
+    );
     final segments = <StaveStripSegment>[];
     for (var i = 0; i < rows.length; i++) {
       final row = rows[i];
-      final coreTop = row.minTop.clamp(0.0, h);
-      final coreBottom = row.maxBottom.clamp(coreTop + 1.0, h);
-      final coreH = coreBottom - coreTop;
+      final coreTop = row.minTop.clamp(0.0, math.max(0.0, h - 1.0)).toDouble();
+      final coreBottom = row.maxBottom.clamp(math.min(h, coreTop + 1.0), h).toDouble();
+      final coreH = math.max(1.0, coreBottom - coreTop);
 
       final padPx = coreH * padFrac;
       final cropTop = (coreTop - padPx).clamp(0.0, h).toDouble();
       final cropBottom = (coreBottom + padPx).clamp(math.min(h, cropTop + 10.0), h).toDouble();
 
-      double left = hBounds.left;
-      double right = hBounds.right;
-      if (rowMinX[i].isFinite && rowMaxX[i].isFinite && (rowMaxX[i] - rowMinX[i]) >= w * 0.15) {
-        left = (rowMinX[i] - sideMargin).clamp(0.0, w);
-        right = (rowMaxX[i] + sideMargin).clamp(left + 10.0, w);
+      double left = trimHorizontalWhitespace ? hBounds.left : 0.0;
+      double right = trimHorizontalWhitespace ? hBounds.right : w;
+      if (trimHorizontalWhitespace &&
+          rowMinX[i].isFinite &&
+          rowMaxX[i].isFinite &&
+          (rowMaxX[i] - rowMinX[i]) >= w * 0.05) {
+        left = (rowMinX[i] - sideMargin).clamp(0.0, math.max(0.0, w - 10.0)).toDouble();
+        right = (rowMaxX[i] + sideMargin).clamp(math.min(w, left + 10.0), w).toDouble();
+      }
+
+      // Identify grand-staff split Y (midpoint between upper & lower 5-line staffs in this row).
+      double? splitY;
+      final rowStaffs = pageStaffs
+          .where((st) => st.middleY >= coreTop - coreH * 0.25 && st.middleY <= coreBottom + coreH * 0.25)
+          .toList()
+        ..sort((a, b) => a.middleY.compareTo(b.middleY));
+      if (rowStaffs.length >= 2) {
+        splitY = ((rowStaffs.first.bottomY + rowStaffs.last.topY) * 0.5).clamp(coreTop, coreBottom);
       }
 
       segments.add(
@@ -387,6 +465,7 @@ class StaveStripFraming {
           cropBottomY: cropBottom,
           pageWidth: w,
           pageHeight: h,
+          grandStaffSplitY: splitY,
         ),
       );
     }
@@ -397,6 +476,7 @@ class StaveStripFraming {
   static List<StaveStripSegment> extractAll(
     CmusicDocument doc, {
     double verticalPaddingFraction = 0.35,
+    bool trimHorizontalWhitespace = true,
   }) {
     final all = <StaveStripSegment>[];
     for (var i = 0; i < doc.pages.length; i++) {
@@ -408,6 +488,7 @@ class StaveStripFraming {
         pageIndex: i,
         startingGlobalIndex: all.length,
         verticalPaddingFraction: verticalPaddingFraction,
+        trimHorizontalWhitespace: trimHorizontalWhitespace,
         imageWidth: w,
         imageHeight: h,
       );
@@ -417,11 +498,15 @@ class StaveStripFraming {
   }
 
   /// Build an ordered timeline of playable [ScoreBeatEvent]s (notes & chords)
-  /// mapped onto [segments] for real-time microphone score-following.
+  /// mapped onto [segments] for real-time microphone/MIDI score-following.
+  ///
+  /// When [handFilter] is [HandIsolationMode.rightHand] or [HandIsolationMode.leftHand],
+  /// only notes belonging to that hand (upper/treble vs lower/bass staff) are included.
   static List<ScoreBeatEvent> buildScoreTimeline(
     CmusicDocument doc,
-    List<StaveStripSegment> segments,
-  ) {
+    List<StaveStripSegment> segments, {
+    HandIsolationMode handFilter = HandIsolationMode.both,
+  }) {
     if (segments.isEmpty) return const [];
 
     // Group segments by pageIndex and extract 5-line staffs + clefs per page.
@@ -450,9 +535,17 @@ class StaveStripFraming {
 
       final pageSegs = segsByPage[seg.pageIndex]!;
       final pageStaffs = staffsByPage[seg.pageIndex] ?? const <_FiveLineStaff>[];
+      final segStaffs = pageStaffs
+          .where(
+            (st) =>
+                st.middleY >= seg.coreTopY - seg.coreHeight * 0.30 &&
+                st.middleY <= seg.coreBottomY + seg.coreHeight * 0.30,
+          )
+          .toList()
+        ..sort((a, b) => a.middleY.compareTo(b.middleY));
 
-      // Collect labeled notes belonging to this stave segment, resolving exact MIDI octave.
-      final segNotes = <(CmusicNote note, int pc, int? midi)>[];
+      // Collect labeled notes belonging to this stave segment, resolving exact MIDI octave & hand.
+      final segNotes = <(CmusicNote note, int pc, int? midi, bool isRightHand)>[];
       final widths = <double>[];
 
       for (final note in notes) {
@@ -474,10 +567,12 @@ class StaveStripFraming {
         if (closest.globalIndex != seg.globalIndex) continue;
 
         int? midi;
-        if (pageStaffs.isNotEmpty) {
-          _FiveLineStaff nearestStaff = pageStaffs.first;
+        bool isRightHand = true;
+        final candidateStaffs = segStaffs.isNotEmpty ? segStaffs : pageStaffs;
+        if (candidateStaffs.isNotEmpty) {
+          _FiveLineStaff nearestStaff = candidateStaffs.first;
           double bestStaffDist = double.infinity;
-          for (final st in pageStaffs) {
+          for (final st in candidateStaffs) {
             final d = (cy - st.middleY).abs();
             if (d < bestStaffDist) {
               bestStaffDist = d;
@@ -493,9 +588,43 @@ class StaveStripFraming {
             diatonicStepY: nearestStaff.stepY,
             clef: clefKind.name,
           );
+          if (segStaffs.length >= 2) {
+            // Grand staff: upper staff belongs to RH, lower staff(s) belong to LH.
+            final splitY = seg.grandStaffSplitY ??
+                ((segStaffs.first.bottomY + segStaffs.last.topY) * 0.5);
+            isRightHand = nearestStaff.middleY <= splitY;
+          } else {
+            isRightHand = clefKind != _StaffClefKind.bass && clefKind != _StaffClefKind.tenor;
+          }
+        } else {
+          // Fallback when no 5-line staffs are annotated: check region clef, else vertical midpoint.
+          String? regionClef;
+          final regions = page.regions;
+          if (regions != null) {
+            for (final reg in regions) {
+              if (note.center.x >= reg.topleft.x &&
+                  note.center.x <= reg.bottomright.x &&
+                  cy >= reg.topleft.y &&
+                  cy <= reg.bottomright.y) {
+                regionClef = reg.clef.trim().toLowerCase();
+                break;
+              }
+            }
+          }
+          if (regionClef == 'bass' || regionClef == 'tenor') {
+            isRightHand = false;
+          } else if (regionClef == 'treble' || regionClef == 'alto') {
+            isRightHand = true;
+          } else {
+            final midY = seg.grandStaffSplitY ?? ((seg.coreTopY + seg.coreBottomY) * 0.5);
+            isRightHand = cy <= midY;
+          }
         }
 
-        segNotes.add((note, pc, midi));
+        if (handFilter == HandIsolationMode.rightHand && !isRightHand) continue;
+        if (handFilter == HandIsolationMode.leftHand && isRightHand) continue;
+
+        segNotes.add((note, pc, midi, isRightHand));
         if (note.width > 1.0) widths.add(note.width);
       }
 
@@ -540,6 +669,8 @@ class StaveStripFraming {
 
         double sumX = 0;
         final midis = <int>{};
+        final rhMidis = <int>{};
+        final lhMidis = <int>{};
         final pcs = <int>{};
         final beatNotes = <CmusicNote>[];
         final template = Float64List(12);
@@ -549,8 +680,16 @@ class StaveStripFraming {
           sumX += n.center.x;
           final pc = segNotes[k].$2;
           final midi = segNotes[k].$3;
+          final isRh = segNotes[k].$4;
           pcs.add(pc);
-          if (midi != null) midis.add(midi);
+          if (midi != null) {
+            midis.add(midi);
+            if (isRh) {
+              rhMidis.add(midi);
+            } else {
+              lhMidis.add(midi);
+            }
+          }
           template[pc] += 1.0;
         }
         // L2-normalize template for fallback matching.
@@ -578,6 +717,8 @@ class StaveStripFraming {
             pitchClasses: pcs,
             chromaTemplate: template,
             notes: beatNotes,
+            rightHandMidiNotes: rhMidis,
+            leftHandMidiNotes: lhMidis,
           ),
         );
 
@@ -662,13 +803,14 @@ class StaveStripFraming {
         }
       }
 
-      // Build measure edges, handling staves that omit an opening or closing barline.
+      // Build measure edges, handling staves that omit an opening or closing barline
+      // or have notes close to the outer barlines.
       final edges = <double>[];
-      if (cleanBars.isEmpty || segNotes.first.$1.center.x < cleanBars.first - 15.0) {
+      if (cleanBars.isEmpty || segNotes.first.$1.center.x < cleanBars.first) {
         edges.add(math.max(seg.leftX, segNotes.first.$1.center.x - 15.0));
       }
       edges.addAll(cleanBars);
-      if (cleanBars.isEmpty || segNotes.last.$1.center.x > cleanBars.last + 15.0) {
+      if (cleanBars.isEmpty || segNotes.last.$1.center.x > cleanBars.last) {
         edges.add(math.min(seg.rightX, segNotes.last.$1.center.x + 15.0));
       }
       if (edges.length < 2) continue;
@@ -754,6 +896,7 @@ class StaveStripFraming {
           firstEv = bestIdx;
           lastEv = bestIdx;
         }
+        if (firstEv < 0 || lastEv < 0) continue;
 
         final startFrac = ((startX - seg.leftX) / seg.cropWidth).clamp(0.0, 1.0);
         final endFrac = ((endX - seg.leftX) / seg.cropWidth).clamp(startFrac, 1.0);
@@ -865,9 +1008,33 @@ class StaveStripFraming {
       final middleY = g.length == 5 ? g[2] : (topY + bottomY) / 2.0;
 
       final staffClefs = clefsPerStaff[i]..sort((a, b) => a.$1.compareTo(b.$1));
+      _StaffClefKind? regionFallbackClef;
+      if (staffClefs.isEmpty && page.regions != null && page.regions!.isNotEmpty) {
+        int trebleVotes = 0;
+        int bassVotes = 0;
+        for (final reg in page.regions!) {
+          if (middleY >= reg.topleft.y - actualLineSpace &&
+              middleY <= reg.bottomright.y + actualLineSpace) {
+            final rc = reg.clef.trim().toLowerCase();
+            if (rc == 'bass' || rc == 'tenor') {
+              bassVotes++;
+            } else if (rc == 'treble' || rc == 'alto') {
+              trebleVotes++;
+            }
+          }
+        }
+        if (bassVotes > trebleVotes) {
+          regionFallbackClef = bassKind;
+        } else if (trebleVotes > 0) {
+          regionFallbackClef = trebleKind;
+        }
+      }
       final defaultClef = staffClefs.isNotEmpty
           ? staffClefs.first.$2
-          : (validGroups.length >= 2 && i.isOdd ? bassKind : trebleKind);
+          : (regionFallbackClef ??
+              (validGroups.length >= 2 && validGroups.length.isEven && i.isOdd
+                  ? bassKind
+                  : trebleKind));
 
       result.add(
         _FiveLineStaff(

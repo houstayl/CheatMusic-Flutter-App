@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/cmusic_models.dart';
@@ -25,6 +26,8 @@ class SheetMusicPainter extends CustomPainter {
   final bool colorsEnabled;
   final CmusicFeature? selectedFeature;
   final bool showEditGuides;
+  final Rect? _selectedRectSnapshot;
+  final Offset? _selectedCenterSnapshot;
 
   SheetMusicPainter({
     required this.pageImage,
@@ -33,7 +36,8 @@ class SheetMusicPainter extends CustomPainter {
     required this.colorsEnabled,
     this.selectedFeature,
     this.showEditGuides = false,
-  });
+  })  : _selectedRectSnapshot = selectedFeature?.rect,
+        _selectedCenterSnapshot = selectedFeature?.center.toOffset();
 
   /// Compute the directional shading rect matching desktop `fill_in_feature_without_writing`.
   static Rect directionalRect(CmusicFeature feature) {
@@ -56,21 +60,38 @@ class SheetMusicPainter extends CustomPainter {
   }
 
   /// Paint the colored CheatMusic overlays onto [canvas] in native image pixel coordinates.
+  ///
+  /// Pass [isolateLayer] = `false` when already drawing into an isolated offscreen
+  /// `PictureRecorder` (e.g. [bakeColoredPage]) to avoid a redundant ~14 MB GPU render target.
   static void paintColoredPageOnCanvas(
     Canvas canvas,
     ui.Image pageImage,
     CmusicPage pageData,
-    ColorSchemePreset colorScheme,
-  ) {
-    final imgW = pageImage.width.toDouble();
-    final imgH = pageImage.height.toDouble();
-    final fullImgRect = Rect.fromLTWH(0, 0, imgW, imgH);
+    ColorSchemePreset colorScheme, {
+    bool isolateLayer = true,
+  }) {
+    final srcW = pageImage.width.toDouble();
+    final srcH = pageImage.height.toDouble();
+    final nativeW = pageData.width > 0 ? pageData.width.toDouble() : srcW;
+    final nativeH = pageData.height > 0 ? pageData.height.toDouble() : srcH;
+    final fullNativeRect = Rect.fromLTWH(0, 0, nativeW, nativeH);
     final imgPaint = Paint()..filterQuality = FilterQuality.medium;
 
     // Isolate page + screen-blended overlays so BlendMode.screen blends strictly
     // against the white/black page image (not any dark background behind it).
-    canvas.saveLayer(fullImgRect, Paint());
-    canvas.drawImage(pageImage, Offset.zero, imgPaint);
+    if (isolateLayer) {
+      canvas.saveLayer(fullNativeRect, Paint());
+    }
+    if ((srcW - nativeW).abs() > 0.5 || (srcH - nativeH).abs() > 0.5) {
+      canvas.drawImageRect(
+        pageImage,
+        Rect.fromLTWH(0, 0, srcW, srcH),
+        fullNativeRect,
+        imgPaint,
+      );
+    } else {
+      canvas.drawImage(pageImage, Offset.zero, imgPaint);
+    }
 
     final screenPaint = Paint()..blendMode = BlendMode.screen;
     final hollowFillPaint = Paint()..style = PaintingStyle.fill;
@@ -122,7 +143,9 @@ class SheetMusicPainter extends CustomPainter {
       }
     }
 
-    canvas.restore();
+    if (isolateLayer) {
+      canvas.restore();
+    }
   }
 
   /// Pre-composite a colored page ONCE into a flat GPU [ui.Image] texture.
@@ -132,20 +155,26 @@ class SheetMusicPainter extends CustomPainter {
     ui.Image baseImage,
     CmusicPage pageData,
     ColorSchemePreset colorScheme, {
-    int maxWidth = 1600,
+    int maxWidth = 1400,
   }) async {
-    final srcW = baseImage.width;
-    final srcH = baseImage.height;
-    final scale = srcW > maxWidth ? maxWidth / srcW : 1.0;
-    final outW = math.max(1, (srcW * scale).round());
-    final outH = math.max(1, (srcH * scale).round());
+    final nativeW = pageData.width > 0 ? pageData.width : baseImage.width;
+    final nativeH = pageData.height > 0 ? pageData.height : baseImage.height;
+    final scale = nativeW > maxWidth ? maxWidth / nativeW : 1.0;
+    final outW = math.max(1, (nativeW * scale).round());
+    final outH = math.max(1, (nativeH * scale).round());
 
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder, Rect.fromLTWH(0, 0, outW.toDouble(), outH.toDouble()));
     if (scale != 1.0) {
       canvas.scale(scale, scale);
     }
-    paintColoredPageOnCanvas(canvas, baseImage, pageData, colorScheme);
+    paintColoredPageOnCanvas(
+      canvas,
+      baseImage,
+      pageData,
+      colorScheme,
+      isolateLayer: false,
+    );
     final picture = recorder.endRecording();
     try {
       return await picture.toImage(outW, outH);
@@ -207,9 +236,11 @@ class SheetMusicPainter extends CustomPainter {
     return oldDelegate.pageImage != pageImage ||
         oldDelegate.pageData != pageData ||
         oldDelegate.colorScheme.id != colorScheme.id ||
-        oldDelegate.colorScheme.colors != colorScheme.colors ||
+        !mapEquals(oldDelegate.colorScheme.colors, colorScheme.colors) ||
         oldDelegate.colorsEnabled != colorsEnabled ||
         oldDelegate.selectedFeature != selectedFeature ||
+        oldDelegate._selectedRectSnapshot != _selectedRectSnapshot ||
+        oldDelegate._selectedCenterSnapshot != _selectedCenterSnapshot ||
         oldDelegate.showEditGuides != showEditGuides;
   }
 }

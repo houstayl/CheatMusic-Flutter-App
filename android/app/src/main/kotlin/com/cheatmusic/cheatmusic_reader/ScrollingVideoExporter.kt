@@ -22,6 +22,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import androidx.core.content.FileProvider
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
@@ -41,6 +42,7 @@ import kotlin.math.min
 class ScrollingVideoExporter(private val context: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val cancelled = AtomicBoolean(false)
+    private val inProgress = AtomicBoolean(false)
     @Volatile
     private var progressSink: EventChannel.EventSink? = null
 
@@ -85,8 +87,14 @@ class ScrollingVideoExporter(private val context: Context) {
     )
 
     fun exportVideo(args: Map<String, Any?>, result: MethodChannel.Result) {
+        if (!inProgress.compareAndSet(false, true)) {
+            mainHandler.post {
+                result.error("EXPORT_BUSY", "A video export is already in progress.", null)
+            }
+            return
+        }
         cancelled.set(false)
-        Thread {
+        Thread({
             val tempDir = File(context.cacheDir, "video_export_work_${System.currentTimeMillis()}")
             tempDir.mkdirs()
             val tempM4a = File(tempDir, "audio.m4a")
@@ -104,10 +112,10 @@ class ScrollingVideoExporter(private val context: Context) {
                     ?: throw IllegalArgumentException("Missing audioPath")
                 val outputFileName = (args["outputFileName"] as? String ?: "CheatMusic_scrolling.mp4")
                     .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
-                val width = ((args["width"] as? Number)?.toInt() ?: 1280).let { it - (it % 16) }
-                val height = ((args["height"] as? Number)?.toInt() ?: 720).let { it - (it % 16) }
-                val fps = (args["fps"] as? Number)?.toInt() ?: 30
-                val startAudioMs = (args["startAudioMs"] as? Number)?.toInt() ?: 0
+                val width = ((args["width"] as? Number)?.toInt() ?: 1280).let { (it - (it % 16)).coerceAtLeast(64) }
+                val height = ((args["height"] as? Number)?.toInt() ?: 720).let { (it - (it % 16)).coerceAtLeast(64) }
+                val fps = ((args["fps"] as? Number)?.toInt() ?: 30).coerceIn(15, 60)
+                val startAudioMs = ((args["startAudioMs"] as? Number)?.toInt() ?: 0).coerceAtLeast(0)
                 val durationMs = ((args["durationMs"] as? Number)?.toInt() ?: 1000).coerceAtLeast(500)
                 val showPlayhead = (args["showPlayhead"] as? Boolean) ?: true
                 val playheadFrac = (args["playheadFrac"] as? Number)?.toDouble() ?: 0.28
@@ -166,6 +174,16 @@ class ScrollingVideoExporter(private val context: Context) {
                         right = (m["right"] as Number).toFloat(),
                         bottom = (m["bottom"] as Number).toFloat()
                     )
+                }.sortedBy { it.timeMs }
+
+                // Prefix max-right lets us advance a sliding start index safely in O(1) amortized time.
+                val boxPrefixMaxRight = FloatArray(noteBoxes.size)
+                var runningMaxRight = Float.NEGATIVE_INFINITY
+                for (i in noteBoxes.indices) {
+                    if (noteBoxes[i].right > runningMaxRight) {
+                        runningMaxRight = noteBoxes[i].right
+                    }
+                    boxPrefixMaxRight[i] = runningMaxRight
                 }
 
                 // Step 1: Prepare clean AAC audio track (handles mp3, wav, m4a, ogg, flac & trimming)
@@ -219,13 +237,20 @@ class ScrollingVideoExporter(private val context: Context) {
                 fun drainVideoEncoder(endOfStream: Boolean) {
                     val enc = videoEncoder ?: return
                     val mux = muxer ?: return
+                    var eosSpinRetries = 0
                     while (true) {
+                        if (cancelled.get()) {
+                            throw InterruptedException("Export cancelled.")
+                        }
                         val outIdx = enc.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
                         when {
                             outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                                 if (!endOfStream) break
+                                eosSpinRetries++
+                                if (eosSpinRetries >= 250) break // ~2.5s safety bound against stalled codec EOS
                             }
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                eosSpinRetries = 0
                                 if (!muxerStarted) {
                                     videoTrackOut = mux.addTrack(enc.outputFormat)
                                     audioTrackOut = mux.addTrack(aacFormat!!)
@@ -234,6 +259,7 @@ class ScrollingVideoExporter(private val context: Context) {
                                 }
                             }
                             outIdx >= 0 -> {
+                                eosSpinRetries = 0
                                 val encoded = enc.getOutputBuffer(outIdx)
                                 if (encoded != null && bufferInfo.size > 0 &&
                                     (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
@@ -306,6 +332,9 @@ class ScrollingVideoExporter(private val context: Context) {
                 val dstRect = RectF()
                 val boxRect = RectF()
                 val tickPath = Path()
+                var useHardwareCanvas = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                var boxStartIdx = 0
+                var prevScrollX = 0f
 
                 fun docXAtTime(tMs: Int): Double {
                     if (keyframes.isEmpty()) {
@@ -333,8 +362,21 @@ class ScrollingVideoExporter(private val context: Context) {
                     val tMs = ((frame.toLong() * 1000L) / fps).toInt()
                     val playheadDocX = docXAtTime(tMs)
                     val scrollX = (playheadDocX - width * playheadFrac).coerceIn(0.0, maxScrollX).toFloat()
+                    if (scrollX < prevScrollX) {
+                        boxStartIdx = 0
+                    }
+                    prevScrollX = scrollX
 
-                    val canvas: Canvas = inputSurface.lockCanvas(null)
+                    val canvas: Canvas = if (useHardwareCanvas && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        try {
+                            inputSurface.lockHardwareCanvas()
+                        } catch (_: Throwable) {
+                            useHardwareCanvas = false
+                            inputSurface.lockCanvas(null)
+                        }
+                    } else {
+                        inputSurface.lockCanvas(null)
+                    }
                     try {
                         canvas.drawColor(bgColor)
 
@@ -368,9 +410,13 @@ class ScrollingVideoExporter(private val context: Context) {
                             }
                         }
 
-                        // Optional unfilled outline boxes around played/current notes
+                        // Optional unfilled outline boxes around played/current notes (O(visible) via sliding start)
                         if (noteBoxes.isNotEmpty()) {
-                            for (b in noteBoxes) {
+                            while (boxStartIdx < noteBoxes.size && boxPrefixMaxRight[boxStartIdx] < scrollX) {
+                                boxStartIdx++
+                            }
+                            for (bi in boxStartIdx until noteBoxes.size) {
+                                val b = noteBoxes[bi]
                                 if (b.timeMs > tMs) break
                                 val bx1 = b.left - scrollX
                                 val bx2 = b.right - scrollX
@@ -483,13 +529,69 @@ class ScrollingVideoExporter(private val context: Context) {
                     try { muxer.release() } catch (_: Exception) {}
                 }
                 try { tempDir.deleteRecursively() } catch (_: Exception) {}
+                inProgress.set(false)
             }
-        }.start()
+        }, "CheatMusicVideoExport").start()
+    }
+
+    /**
+     * Convert an arbitrary PCM buffer (8/16/24/32-bit int or 32-bit float, any channel count)
+     * into 16-bit little-endian PCM matching [outChannels] (1 or 2), optionally skipping
+     * [skipFrames] leading frames for sample-accurate trimming.
+     */
+    private fun convertPcmTo16Bit(
+        src: ByteBuffer,
+        byteCount: Int,
+        srcEncoding: Int,
+        srcChannels: Int,
+        outChannels: Int,
+        skipFrames: Int
+    ): ByteArray {
+        val safeSrcCh = srcChannels.coerceAtLeast(1)
+        val bps = AudioScoreEngine.bytesPerPcmSample(srcEncoding)
+        val frameBytes = bps * safeSrcCh
+        val totalFrames = byteCount / frameBytes
+        if (totalFrames <= skipFrames) return ByteArray(0)
+
+        val keepFrames = totalFrames - skipFrames
+        val slice = src.slice().order(ByteOrder.LITTLE_ENDIAN)
+        slice.position(skipFrames * frameBytes)
+
+        if (srcEncoding == AudioFormat.ENCODING_PCM_16BIT && safeSrcCh == outChannels) {
+            val outBytes = ByteArray(keepFrames * outChannels * 2)
+            slice.get(outBytes)
+            return outBytes
+        }
+
+        val outBytes = ByteArray(keepFrames * outChannels * 2)
+        val outBb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
+        for (f in 0 until keepFrames) {
+            var l = 0f
+            var r = 0f
+            if (safeSrcCh == 1) {
+                l = AudioScoreEngine.readPcmSampleFloat(slice, srcEncoding)
+                r = l
+            } else {
+                l = AudioScoreEngine.readPcmSampleFloat(slice, srcEncoding)
+                r = AudioScoreEngine.readPcmSampleFloat(slice, srcEncoding)
+                for (c in 2 until safeSrcCh) {
+                    AudioScoreEngine.readPcmSampleFloat(slice, srcEncoding)
+                }
+            }
+            if (outChannels == 1) {
+                val m = (((l + r) * 0.5f) * 32767f).toInt().coerceIn(-32768, 32767)
+                outBb.putShort(m.toShort())
+            } else {
+                outBb.putShort((l * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+                outBb.putShort((r * 32767f).toInt().coerceIn(-32768, 32767).toShort())
+            }
+        }
+        return outBytes
     }
 
     /**
      * Decode [startAudioMs .. startAudioMs + durationMs] from [audioPath] and encode as clean
-     * AAC-LC inside [outputM4a] so any source format (mp3, wav, ogg, flac, m4a) muxes reliably.
+     * AAC-LC inside [outputM4a] so any source format (mp3, wav, ogg, flac, m4a, HE-AAC) muxes reliably.
      */
     private fun prepareAacAudioTrack(
         audioPath: String,
@@ -526,16 +628,17 @@ class ScrollingVideoExporter(private val context: Context) {
             }
             extractor.selectTrack(trackIndex)
             if (startAudioMs > 0) {
-                extractor.seekTo(startAudioMs * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                extractor.seekTo(startAudioMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
             }
 
             val mime = inFmt.getString(MediaFormat.KEY_MIME)!!
             var sampleRate = if (inFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else 44100
-            var channels = if (inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+            var srcChannels = if (inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
             } else 2
+            var outChannels = srcChannels.coerceIn(1, 2)
             var pcmEncoding = if (inFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                 inFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
             } else AudioFormat.ENCODING_PCM_16BIT
@@ -547,17 +650,30 @@ class ScrollingVideoExporter(private val context: Context) {
                 decoder.start()
             }
 
-            val encFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
-                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                setInteger(MediaFormat.KEY_BIT_RATE, if (channels == 1) 96_000 else 128_000)
-                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536)
-            }
-            encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-            encoder.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            encoder.start()
-
             muxer = MediaMuxer(outputM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             var audioTrackOut = -1
+
+            fun ensureEncoderConfigured(): MediaCodec {
+                encoder?.let { return it }
+                val encFmt = MediaFormat.createAudioFormat(
+                    MediaFormat.MIMETYPE_AUDIO_AAC,
+                    sampleRate,
+                    outChannels
+                ).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, if (outChannels == 1) 96_000 else 128_000)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 65536)
+                }
+                val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+                enc.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                enc.start()
+                encoder = enc
+                return enc
+            }
+
+            if (isRawPcm) {
+                ensureEncoderConfigured()
+            }
 
             val decInfo = MediaCodec.BufferInfo()
             val encInfo = MediaCodec.BufferInfo()
@@ -568,9 +684,16 @@ class ScrollingVideoExporter(private val context: Context) {
             var encOutputEos = false
 
             val startUs = startAudioMs * 1000L
-            val maxOutFrames = (durationMs.toLong() * sampleRate) / 1000L
+            var maxOutFrames = (durationMs.toLong() * sampleRate) / 1000L
             var queuedFrames = 0L
             val pendingPcm = ArrayDeque<ByteArray>()
+
+            fun computeSkipFrames(ptsUs: Long, totalFrames: Int): Int {
+                if (startUs <= 0L || ptsUs >= startUs) return 0
+                val deltaUs = startUs - ptsUs
+                val skip = ((deltaUs * sampleRate) / 1_000_000L).toInt()
+                return skip.coerceIn(0, totalFrames)
+            }
 
             fun drainEncoder() {
                 val enc = encoder ?: return
@@ -619,11 +742,20 @@ class ScrollingVideoExporter(private val context: Context) {
                             decOutputEos = true
                         } else {
                             val pts = extractor.sampleTime
-                            if (sz > 0 && pts >= startUs - 50_000L) {
-                                val bytes = ByteArray(sz)
+                            if (sz > 0) {
                                 buf.position(0)
-                                buf.get(bytes)
-                                pendingPcm.addLast(bytes)
+                                buf.limit(sz)
+                                val bps = AudioScoreEngine.bytesPerPcmSample(pcmEncoding)
+                                val totalFrames = sz / (bps * srcChannels)
+                                val skip = computeSkipFrames(pts, totalFrames)
+                                if (skip < totalFrames) {
+                                    val converted = convertPcmTo16Bit(
+                                        buf, sz, pcmEncoding, srcChannels, outChannels, skip
+                                    )
+                                    if (converted.isNotEmpty()) {
+                                        pendingPcm.addLast(converted)
+                                    }
+                                }
                             }
                             extractor.advance()
                         }
@@ -651,51 +783,39 @@ class ScrollingVideoExporter(private val context: Context) {
                         when {
                             outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                                 val fmt = dec.outputFormat
+                                if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                                    sampleRate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                    maxOutFrames = (durationMs.toLong() * sampleRate) / 1000L
+                                }
+                                if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                                    srcChannels = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                                    if (encoder == null) {
+                                        outChannels = srcChannels.coerceIn(1, 2)
+                                    }
+                                }
                                 if (fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                                     pcmEncoding = fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
                                 }
+                                // Lazily configure AAC encoder with the true decoded sample rate & channels
+                                // (fixes HE-AAC / SBR streams where container header reports half sample rate).
+                                ensureEncoderConfigured()
                             }
                             outIdx >= 0 -> {
+                                ensureEncoderConfigured()
                                 val outBuf = dec.getOutputBuffer(outIdx)
-                                if (outBuf != null && decInfo.size > 0 && decInfo.presentationTimeUs >= startUs - 50_000L) {
+                                if (outBuf != null && decInfo.size > 0) {
                                     outBuf.position(decInfo.offset)
                                     outBuf.limit(decInfo.offset + decInfo.size)
-                                    val srcChannels = dec.outputFormat.let {
-                                        if (it.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) it.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else channels
-                                    }.coerceAtLeast(1)
-
-                                    val converted: ByteArray = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT || srcChannels != channels) {
-                                        val slice = outBuf.slice().order(ByteOrder.LITTLE_ENDIAN)
-                                        val bps = if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-                                        val frames = decInfo.size / (bps * srcChannels)
-                                        val outBytes = ByteArray(frames * channels * 2)
-                                        val outBb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
-                                        for (f in 0 until frames) {
-                                            var l = 0f
-                                            var r = 0f
-                                            if (pcmEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
-                                                l = slice.float
-                                                r = if (srcChannels > 1) slice.float else l
-                                                for (c in 2 until srcChannels) slice.float
-                                            } else {
-                                                l = slice.short / 32768f
-                                                r = if (srcChannels > 1) slice.short / 32768f else l
-                                                for (c in 2 until srcChannels) slice.short
-                                            }
-                                            if (channels == 1) {
-                                                val m = (((l + r) * 0.5f) * 32767f).toInt().coerceIn(-32768, 32767)
-                                                outBb.putShort(m.toShort())
-                                            } else {
-                                                outBb.putShort((l * 32767f).toInt().coerceIn(-32768, 32767).toShort())
-                                                outBb.putShort((r * 32767f).toInt().coerceIn(-32768, 32767).toShort())
-                                            }
+                                    val bps = AudioScoreEngine.bytesPerPcmSample(pcmEncoding)
+                                    val totalFrames = decInfo.size / (bps * srcChannels)
+                                    val skip = computeSkipFrames(decInfo.presentationTimeUs, totalFrames)
+                                    if (skip < totalFrames) {
+                                        val converted = convertPcmTo16Bit(
+                                            outBuf, decInfo.size, pcmEncoding, srcChannels, outChannels, skip
+                                        )
+                                        if (converted.isNotEmpty()) {
+                                            pendingPcm.addLast(converted)
                                         }
-                                        outBytes
-                                    } else {
-                                        ByteArray(decInfo.size).also { outBuf.get(it) }
-                                    }
-                                    if (converted.isNotEmpty()) {
-                                        pendingPcm.addLast(converted)
                                     }
                                 }
                                 dec.releaseOutputBuffer(outIdx, false)
@@ -708,50 +828,63 @@ class ScrollingVideoExporter(private val context: Context) {
                 }
 
                 // Feed encoder from pendingPcm
-                while (!encInputEos && pendingPcm.isNotEmpty()) {
-                    val encInIdx = encoder.dequeueInputBuffer(2_000)
-                    if (encInIdx < 0) break
-                    val encInBuf = encoder.getInputBuffer(encInIdx)!!
-                    encInBuf.clear()
-                    val chunk = pendingPcm.removeFirst()
-                    val bytesPerFrame = channels * 2
-                    val remainFrames = maxOutFrames - queuedFrames
-                    if (remainFrames <= 0L) {
-                        encoder.queueInputBuffer(encInIdx, 0, 0, (queuedFrames * 1_000_000L) / sampleRate, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        encInputEos = true
-                        pendingPcm.clear()
-                        break
-                    }
-                    val maxBytes = min(chunk.size, min(encInBuf.capacity(), (remainFrames * bytesPerFrame).toInt()))
-                    val alignedBytes = maxBytes - (maxBytes % bytesPerFrame)
-                    if (alignedBytes > 0) {
-                        encInBuf.put(chunk, 0, alignedBytes)
-                        val ptsUs = (queuedFrames * 1_000_000L) / sampleRate
-                        queuedFrames += alignedBytes / bytesPerFrame
-                        encoder.queueInputBuffer(encInIdx, 0, alignedBytes, ptsUs, 0)
-                        if (alignedBytes < chunk.size) {
-                            pendingPcm.addFirst(chunk.copyOfRange(alignedBytes, chunk.size))
+                val enc = encoder
+                if (enc != null) {
+                    while (!encInputEos && pendingPcm.isNotEmpty()) {
+                        val encInIdx = enc.dequeueInputBuffer(2_000)
+                        if (encInIdx < 0) break
+                        val encInBuf = enc.getInputBuffer(encInIdx)!!
+                        encInBuf.clear()
+                        val chunk = pendingPcm.removeFirst()
+                        val bytesPerFrame = outChannels * 2
+                        val remainFrames = maxOutFrames - queuedFrames
+                        if (remainFrames <= 0L) {
+                            enc.queueInputBuffer(
+                                encInIdx,
+                                0,
+                                0,
+                                (queuedFrames * 1_000_000L) / sampleRate,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            encInputEos = true
+                            pendingPcm.clear()
+                            break
                         }
-                    } else {
-                        encoder.queueInputBuffer(encInIdx, 0, 0, (queuedFrames * 1_000_000L) / sampleRate, 0)
+                        val remainBytes = min(Int.MAX_VALUE.toLong(), remainFrames * bytesPerFrame).toInt()
+                        val maxBytes = min(chunk.size, min(encInBuf.capacity(), remainBytes))
+                        val alignedBytes = maxBytes - (maxBytes % bytesPerFrame)
+                        if (alignedBytes > 0) {
+                            encInBuf.put(chunk, 0, alignedBytes)
+                            val ptsUs = (queuedFrames * 1_000_000L) / sampleRate
+                            queuedFrames += alignedBytes / bytesPerFrame
+                            enc.queueInputBuffer(encInIdx, 0, alignedBytes, ptsUs, 0)
+                            if (alignedBytes < chunk.size) {
+                                pendingPcm.addFirst(chunk.copyOfRange(alignedBytes, chunk.size))
+                            }
+                        } else {
+                            enc.queueInputBuffer(encInIdx, 0, 0, (queuedFrames * 1_000_000L) / sampleRate, 0)
+                        }
                     }
-                }
 
-                if (!encInputEos && (decOutputEos || queuedFrames >= maxOutFrames) && pendingPcm.isEmpty()) {
-                    val encInIdx = encoder.dequeueInputBuffer(2_000)
-                    if (encInIdx >= 0) {
-                        encoder.queueInputBuffer(
-                            encInIdx,
-                            0,
-                            0,
-                            (queuedFrames * 1_000_000L) / sampleRate,
-                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                        )
-                        encInputEos = true
+                    if (!encInputEos && (decOutputEos || queuedFrames >= maxOutFrames) && pendingPcm.isEmpty()) {
+                        val encInIdx = enc.dequeueInputBuffer(2_000)
+                        if (encInIdx >= 0) {
+                            enc.queueInputBuffer(
+                                encInIdx,
+                                0,
+                                0,
+                                (queuedFrames * 1_000_000L) / sampleRate,
+                                MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                            )
+                            encInputEos = true
+                        }
                     }
-                }
 
-                drainEncoder()
+                    drainEncoder()
+                } else if (decOutputEos) {
+                    // Empty audio stream: configure encoder briefly to produce valid EOS or fail cleanly.
+                    ensureEncoderConfigured()
+                }
             }
 
             if (muxerStarted) {
@@ -784,12 +917,17 @@ class ScrollingVideoExporter(private val context: Context) {
             }
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                 ?: throw IllegalStateException("Could not create MediaStore entry for video.")
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(sourceMp4).use { inp -> inp.copyTo(out) }
-            } ?: throw IllegalStateException("Could not write exported video stream.")
-            values.clear()
-            values.put(MediaStore.Video.Media.IS_PENDING, 0)
-            resolver.update(uri, values, null, null)
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(sourceMp4).use { inp -> inp.copyTo(out) }
+                } ?: throw IllegalStateException("Could not write exported video stream.")
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                try { resolver.delete(uri, null, null) } catch (_: Exception) {}
+                throw e
+            }
             return Pair(uri.toString(), "Movies/CheatMusic/$safeName")
         } else {
             @Suppress("DEPRECATION")
@@ -802,7 +940,16 @@ class ScrollingVideoExporter(private val context: Context) {
             FileInputStream(sourceMp4).use { inp ->
                 FileOutputStream(outFile).use { out -> inp.copyTo(out) }
             }
-            return Pair(Uri.fromFile(outFile).toString(), outFile.absolutePath)
+            val shareUri = try {
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    outFile
+                )
+            } catch (_: Exception) {
+                Uri.fromFile(outFile)
+            }
+            return Pair(shareUri.toString(), outFile.absolutePath)
         }
     }
 }

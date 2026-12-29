@@ -15,6 +15,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
     companion object {
@@ -24,17 +25,25 @@ class MainActivity : FlutterActivity() {
         private const val LINKS_CHANNEL = "com.cheatmusic.cheatmusic_reader/links"
         private const val AUDIO_SYNC_CHANNEL = "com.cheatmusic.cheatmusic_reader/audio_sync"
         private const val EXPORT_PROGRESS_CHANNEL = "com.cheatmusic.cheatmusic_reader/export_progress"
+        private const val METRONOME_CHANNEL = "com.cheatmusic.cheatmusic_reader/metronome"
+        private const val METRONOME_BEATS_CHANNEL = "com.cheatmusic.cheatmusic_reader/metronome_beats"
+        private const val PIANO_SYNTH_CHANNEL = "com.cheatmusic.cheatmusic_reader/piano_synth"
         private const val SAMPLE_RATE = 22050
         private const val HOP_SAMPLES = 1024 // ~46.4 ms per frame
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val isRecording = AtomicBoolean(false)
+    private val micSessionGen = AtomicInteger(0)
+    @Volatile
+    private var activeMicSink: EventChannel.EventSink? = null
     private var audioRecord: AudioRecord? = null
     private var recordThread: Thread? = null
     private lateinit var audioScoreEngine: AudioScoreEngine
     private lateinit var videoExporter: ScrollingVideoExporter
     private lateinit var midiInputBridge: MidiInputBridge
+    private val metronomeEngine = MetronomeEngine()
+    private val pianoSynthEngine = PianoSynthEngine()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -59,11 +68,7 @@ class MainActivity : FlutterActivity() {
                         if (audioPath.isNullOrBlank()) {
                             result.error("INVALID_ARGS", "Missing audioPath", null)
                         } else {
-                            try {
-                                result.success(audioScoreEngine.loadAudio(audioPath))
-                            } catch (e: Exception) {
-                                result.error("AUDIO_LOAD_ERROR", e.message, null)
-                            }
+                            audioScoreEngine.loadAudioAsync(audioPath, result)
                         }
                     }
                     "playAudio" -> result.success(audioScoreEngine.playAudio())
@@ -105,11 +110,7 @@ class MainActivity : FlutterActivity() {
                         if (sourcePath.isBlank()) {
                             result.error("INVALID_ARGS", "Missing sourcePath", null)
                         } else {
-                            try {
-                                result.success(audioScoreEngine.saveDiagnosticFile(sourcePath, fileName))
-                            } catch (e: Exception) {
-                                result.error("SAVE_DIAG_ERROR", e.message, null)
-                            }
+                            audioScoreEngine.saveDiagnosticFileAsync(sourcePath, fileName, result)
                         }
                     }
                     "shareDiagnosticFile" -> {
@@ -140,7 +141,13 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     try {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        val parsed = Uri.parse(url.trim())
+                        val scheme = parsed.scheme?.lowercase()
+                        if ((scheme != "https" && scheme != "http") || parsed.host.isNullOrBlank()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val intent = Intent(Intent.ACTION_VIEW, parsed).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         }
                         startActivity(intent)
@@ -182,6 +189,62 @@ class MainActivity : FlutterActivity() {
                     midiInputBridge.stopListening()
                 }
             })
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METRONOME_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "start" -> {
+                        val bpm = (call.argument<Number>("bpm"))?.toInt() ?: 100
+                        val beats = (call.argument<Number>("beatsPerMeasure"))?.toInt() ?: 4
+                        val accent = call.argument<Boolean>("accentFirst") ?: true
+                        val vol = (call.argument<Number>("volume"))?.toFloat() ?: 0.85f
+                        val sound = call.argument<Boolean>("soundEnabled") ?: true
+                        result.success(metronomeEngine.start(bpm, beats, accent, vol, sound))
+                    }
+                    "update" -> {
+                        metronomeEngine.updateConfig(
+                            bpm = (call.argument<Number>("bpm"))?.toInt(),
+                            beatsPerMeasure = (call.argument<Number>("beatsPerMeasure"))?.toInt(),
+                            accentFirst = call.argument<Boolean>("accentFirst"),
+                            volume = (call.argument<Number>("volume"))?.toFloat(),
+                            soundEnabled = call.argument<Boolean>("soundEnabled")
+                        )
+                        result.success(true)
+                    }
+                    "stop" -> {
+                        metronomeEngine.stop()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, METRONOME_BEATS_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    metronomeEngine.setBeatSink(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    metronomeEngine.setBeatSink(null)
+                }
+            })
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PIANO_SYNTH_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "playChord" -> {
+                        val rawMidis = call.argument<List<*>>("midis") ?: emptyList<Any>()
+                        val midis = rawMidis.mapNotNull { (it as? Number)?.toInt() }
+                        val durMs = (call.argument<Number>("durationMs"))?.toInt() ?: 600
+                        val vel = (call.argument<Number>("velocity"))?.toDouble() ?: 0.8
+                        pianoSynthEngine.playChord(midis, durMs, vel)
+                        result.success(true)
+                    }
+                    "stopAll" -> {
+                        pianoSynthEngine.stopAll()
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     private fun startMicStream(events: EventChannel.EventSink) {
@@ -236,6 +299,8 @@ class MainActivity : FlutterActivity() {
             return
         }
 
+        val myGen = micSessionGen.incrementAndGet()
+        activeMicSink = events
         audioRecord = recorder
         isRecording.set(true)
         try {
@@ -243,24 +308,28 @@ class MainActivity : FlutterActivity() {
         } catch (e: Exception) {
             stopMicStream()
             mainHandler.post {
-                events.error("AUDIO_START_ERROR", "Failed to start recording: ${e.message}", null)
+                try {
+                    events.error("AUDIO_START_ERROR", "Failed to start recording: ${e.message}", null)
+                } catch (_: Exception) {}
             }
             return
         }
 
         val thread = Thread {
             val buf = ByteArray(chunkBytes)
-            while (isRecording.get()) {
+            while (isRecording.get() && micSessionGen.get() == myGen) {
                 val read = try {
                     recorder.read(buf, 0, buf.size)
                 } catch (_: Exception) {
                     -1
                 }
-                if (read > 0 && isRecording.get()) {
+                if (read > 0 && isRecording.get() && micSessionGen.get() == myGen) {
                     val copy = buf.copyOf(read)
                     mainHandler.post {
-                        if (isRecording.get()) {
-                            events.success(copy)
+                        if (isRecording.get() && micSessionGen.get() == myGen && activeMicSink === events) {
+                            try {
+                                events.success(copy)
+                            } catch (_: Exception) {}
                         }
                     }
                 } else if (read < 0) {
@@ -275,6 +344,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun stopMicStream() {
+        micSessionGen.incrementAndGet()
+        activeMicSink = null
         isRecording.set(false)
         val rec = audioRecord
         audioRecord = null
@@ -284,21 +355,25 @@ class MainActivity : FlutterActivity() {
                     rec.stop()
                 }
             } catch (_: Exception) {}
-            try {
-                rec.release()
-            } catch (_: Exception) {}
         }
         val t = recordThread
         recordThread = null
-        if (t != null && t.isAlive) {
+        if (t != null && t.isAlive && t !== Thread.currentThread()) {
             try {
-                t.join(200)
+                t.join(500)
+            } catch (_: Exception) {}
+        }
+        if (rec != null) {
+            try {
+                rec.release()
             } catch (_: Exception) {}
         }
     }
 
     override fun onDestroy() {
         stopMicStream()
+        metronomeEngine.stop()
+        pianoSynthEngine.stopAll()
         if (::midiInputBridge.isInitialized) {
             midiInputBridge.stopListening()
         }

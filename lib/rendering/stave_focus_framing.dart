@@ -349,3 +349,181 @@ class HalfPageTurnState {
   @override
   String toString() => 'HalfPageTurnState(L=$leftStaveIndex, R=$rightStaveIndex)';
 }
+
+/// Deterministic top-half / bottom-half page state for vertical-scroll half-page turning.
+///
+/// As the musician reads down page `P`:
+/// 1. Starts unsplit (`topPageIndex == bottomPageIndex == P`).
+/// 2. Stepping forward (+1) — or reaching the lower half of page `P` during Mic Follow —
+///    turns the **top half** of the screen ahead to page `P + 1` while keeping the
+///    **bottom half** on page `P` (`topPageIndex == P + 1, bottomPageIndex == P`).
+/// 3. Stepping forward again (+1) — or advancing into page `P + 1` during Mic Follow —
+///    turns the **bottom half** to page `P + 1`, showing full page `P + 1` seamlessly.
+class PageHalfTurnState {
+  static const double lowerHalfTurnThreshold = 0.58;
+  static const double upperHalfCompleteThreshold = 0.25;
+  static const double backtrackResetThreshold = 0.35;
+
+  final int topPageIndex;
+  final int bottomPageIndex;
+
+  const PageHalfTurnState({
+    required this.topPageIndex,
+    required this.bottomPageIndex,
+  });
+
+  const PageHalfTurnState.single(int pageIndex)
+      : topPageIndex = pageIndex,
+        bottomPageIndex = pageIndex;
+
+  bool get isSplit => topPageIndex != bottomPageIndex;
+
+  /// Choose a clean horizontal split fraction (`0..1`) for a page, snapping to the
+  /// inter-stave gap closest to `0.50` within `[0.35, 0.65]` so a grand staff is
+  /// never sliced in half between treble and bass clefs.
+  static double splitFractionForStaves({
+    required List<(double coreTopY, double coreBottomY)> staveVerticalBounds,
+    required double pageHeight,
+  }) {
+    if (staveVerticalBounds.length < 2 || pageHeight <= 1.0) return 0.50;
+    final sorted = List<(double, double)>.from(staveVerticalBounds)
+      ..sort((a, b) => a.$1.compareTo(b.$1));
+    double bestFrac = 0.50;
+    double bestDist = double.infinity;
+    for (var i = 0; i < sorted.length - 1; i++) {
+      final gapY = (sorted[i].$2 + sorted[i + 1].$1) * 0.5;
+      final frac = (gapY / pageHeight).clamp(0.0, 1.0);
+      if (frac < 0.35 || frac > 0.65) continue;
+      final dist = (frac - 0.50).abs();
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestFrac = frac;
+      }
+    }
+    return bestDist.isFinite ? bestFrac : 0.50;
+  }
+
+  /// Advance the top/bottom page half-turn state based on the active Mic Follow event's
+  /// page and vertical fraction [fracY] (`0.0` = top of page, `1.0` = bottom of page).
+  /// Pass [splitFraction] from [splitFractionForStaves] so a stave still in the top half
+  /// (e.g. on page 1 with a title) is never hidden prematurely.
+  PageHalfTurnState advance({
+    required int eventPageIndex,
+    required double fracY,
+    required int totalPages,
+    double? splitFraction,
+  }) {
+    if (totalPages <= 0) return const PageHalfTurnState.single(0);
+    final page = eventPageIndex.clamp(0, totalPages - 1);
+    final f = fracY.clamp(0.0, 1.0);
+    final hasNext = page + 1 < totalPages;
+    final effectiveLowerThreshold = splitFraction != null
+        ? math.max(lowerHalfTurnThreshold, splitFraction + 0.02)
+        : lowerHalfTurnThreshold;
+    final inLowerHalf = hasNext && f >= effectiveLowerThreshold;
+
+    if (!isSplit) {
+      final cur = bottomPageIndex;
+      if (page == cur) {
+        if (inLowerHalf) {
+          return PageHalfTurnState(topPageIndex: page + 1, bottomPageIndex: page);
+        }
+        return PageHalfTurnState.single(page);
+      }
+      if (page == cur + 1) {
+        if (f < upperHalfCompleteThreshold) {
+          return PageHalfTurnState(topPageIndex: page, bottomPageIndex: cur);
+        }
+        if (inLowerHalf) {
+          return PageHalfTurnState(topPageIndex: page + 1, bottomPageIndex: page);
+        }
+        return PageHalfTurnState.single(page);
+      }
+      if (inLowerHalf) {
+        return PageHalfTurnState(topPageIndex: page + 1, bottomPageIndex: page);
+      }
+      return PageHalfTurnState.single(page);
+    }
+
+    // Currently split (typically topPageIndex == bottomPageIndex + 1).
+    if (page == bottomPageIndex) {
+      if (f < backtrackResetThreshold) {
+        return PageHalfTurnState.single(page);
+      }
+      return this;
+    }
+    if (page == topPageIndex) {
+      if (f < upperHalfCompleteThreshold) {
+        return this;
+      }
+      if (inLowerHalf) {
+        return PageHalfTurnState(topPageIndex: page + 1, bottomPageIndex: page);
+      }
+      return PageHalfTurnState.single(page);
+    }
+    if (inLowerHalf) {
+      return PageHalfTurnState(topPageIndex: page + 1, bottomPageIndex: page);
+    }
+    return PageHalfTurnState.single(page);
+  }
+
+  /// Step the top/bottom half-page split manually forward (`delta > 0`) or backward (`delta < 0`).
+  ///
+  /// Forward (`+1`) cycle across pages `0..N-1`:
+  /// `(0, 0) -> (1, 0) -> (1, 1) -> (2, 1) -> (2, 2) -> ... -> (N-1, N-1)`.
+  /// Backward (`-1`) is the exact inverse.
+  PageHalfTurnState step(int delta, {required int totalPages}) {
+    if (totalPages <= 0) return const PageHalfTurnState.single(0);
+    final maxIdx = totalPages - 1;
+    var cur = PageHalfTurnState(
+      topPageIndex: topPageIndex.clamp(0, maxIdx),
+      bottomPageIndex: bottomPageIndex.clamp(0, maxIdx),
+    );
+    if (delta == 0 || totalPages == 1) return cur;
+
+    final steps = delta.abs();
+    final forward = delta > 0;
+    for (var i = 0; i < steps; i++) {
+      if (forward) {
+        if (!cur.isSplit) {
+          if (cur.topPageIndex < maxIdx) {
+            cur = PageHalfTurnState(
+              topPageIndex: cur.topPageIndex + 1,
+              bottomPageIndex: cur.bottomPageIndex,
+            );
+          }
+        } else if (cur.topPageIndex > cur.bottomPageIndex) {
+          cur = PageHalfTurnState.single(cur.topPageIndex);
+        } else {
+          cur = PageHalfTurnState.single(cur.bottomPageIndex);
+        }
+      } else {
+        if (!cur.isSplit) {
+          if (cur.bottomPageIndex > 0) {
+            cur = PageHalfTurnState(
+              topPageIndex: cur.topPageIndex,
+              bottomPageIndex: cur.bottomPageIndex - 1,
+            );
+          }
+        } else if (cur.topPageIndex > cur.bottomPageIndex) {
+          cur = PageHalfTurnState.single(cur.bottomPageIndex);
+        } else {
+          cur = PageHalfTurnState.single(cur.topPageIndex);
+        }
+      }
+    }
+    return cur;
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is PageHalfTurnState &&
+      other.topPageIndex == topPageIndex &&
+      other.bottomPageIndex == bottomPageIndex;
+
+  @override
+  int get hashCode => Object.hash(topPageIndex, bottomPageIndex);
+
+  @override
+  String toString() => 'PageHalfTurnState(T=$topPageIndex, B=$bottomPageIndex)';
+}

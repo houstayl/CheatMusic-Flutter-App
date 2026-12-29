@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 
+import '../theme/app_colors.dart';
+
 /// Lightweight modal bottom sheet opened by tapping the score title in the reader,
 /// allowing instant navigation to adjacent or nearby scores without returning to the library.
 class ScoreSwitcherSheet extends StatefulWidget {
@@ -122,7 +124,7 @@ class _ScoreSwitcherSheetState extends State<ScoreSwitcherSheet> {
             Flexible(
               child: ListView.separated(
                 controller: _scrollController,
-                shrinkWrap: true,
+                shrinkWrap: widget.scorePaths.length <= 12,
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 itemCount: widget.scorePaths.length,
                 separatorBuilder: (_, _) => const SizedBox(height: 6),
@@ -159,8 +161,8 @@ class _ScoreSwitcherSheetState extends State<ScoreSwitcherSheet> {
                               color: isCurrent
                                   ? theme.colorScheme.primary
                                   : isCmusic
-                                      ? const Color(0xFF4DB6AC)
-                                      : const Color(0xFFE57373),
+                                      ? AppColors.badgeCmusic
+                                      : AppColors.badgePdf,
                             ),
                             const SizedBox(width: 10),
                             Expanded(

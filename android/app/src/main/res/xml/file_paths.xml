@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="cheatmusic_movies" path="Movies/CheatMusic/" />
+    <external-path name="cheatmusic_diagnostics" path="Download/CheatMusic Diagnostics/" />
+    <cache-path name="cache" path="." />
+</paths>

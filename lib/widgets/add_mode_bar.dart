@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../theme/app_colors.dart';
+
 enum AddCategory { note, accidental }
 
 /// Minimal Add Mode tool strip (Note: Quarter/Half/Whole or Accidental: ♭♭/♭/♮/♯/♯♯).
@@ -33,15 +35,16 @@ class AddModeBar extends StatelessWidget {
       ('flat', '♭'),
       ('natural', '♮'),
       ('sharp', '♯'),
-      ('double_sharp', '𝄪'),
+      ('double_sharp', '♯♯'),
     ];
 
+    final chrome = ReaderChromeTheme.of(context);
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: const Color(0xEB181B20),
+        color: chrome.barBackground,
         border: Border(
-          bottom: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+          bottom: BorderSide(color: chrome.border),
         ),
       ),
       child: SingleChildScrollView(
@@ -92,7 +95,7 @@ class AddModeBar extends StatelessWidget {
             Text(
               'Drag to draw • 2 fingers to zoom',
               style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.55),
+                color: chrome.foregroundMuted,
                 fontSize: 11,
               ),
             ),

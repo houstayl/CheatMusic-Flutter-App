@@ -2,11 +2,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/practice_section.dart';
 import '../rendering/stave_strip_framing.dart';
+import '../theme/app_colors.dart';
 import '../services/settings_service.dart';
 
 /// Modal bottom sheet to configure and save horizontal-scroll Practice Sections
 /// (Current Page, Current Stave, or user-defined Custom Start/End loops).
-class PracticeSectionSheet extends StatelessWidget {
+class PracticeSectionSheet extends StatefulWidget {
   final AppSettings settings;
   final String filePath;
   final List<StaveStripSegment> segments;
@@ -30,38 +31,68 @@ class PracticeSectionSheet extends StatelessWidget {
     required this.onStartCustomPick,
   });
 
+  @override
+  State<PracticeSectionSheet> createState() => _PracticeSectionSheetState();
+}
+
+class _PracticeSectionSheetState extends State<PracticeSectionSheet> {
+  PracticeSection? _activeSection;
+
+  @override
+  void initState() {
+    super.initState();
+    _activeSection = widget.activeSection;
+  }
+
+  @override
+  void didUpdateWidget(covariant PracticeSectionSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.activeSection != widget.activeSection) {
+      _activeSection = widget.activeSection;
+    }
+  }
+
   Future<void> _renameSection(BuildContext context, PracticeSection section) async {
     final controller = TextEditingController(text: section.name);
-    final updated = await showDialog<String>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Rename Section'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: 'Section name',
-            border: OutlineInputBorder(),
+    String? updated;
+    try {
+      updated = await showDialog<String>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Rename Section'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: 'Section name',
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: (val) => Navigator.of(ctx).pop(val),
           ),
-          onSubmitted: (val) => Navigator.of(ctx).pop(val),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(controller.text),
+              child: const Text('Save'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(controller.text),
-            child: const Text('Save'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
+      );
+    } finally {
+      controller.dispose();
+    }
+    if (!mounted) return;
     if (updated != null && updated.trim().isNotEmpty) {
-      await settings.renamePracticeSection(filePath, section.id, updated.trim());
-      if (activeSection?.id == section.id) {
-        onSelectSection(section.copyWith(name: updated.trim()));
+      final trimmed = updated.trim();
+      await widget.settings.renamePracticeSection(widget.filePath, section.id, trimmed);
+      if (!mounted) return;
+      if (_activeSection?.id == section.id) {
+        final renamed = section.copyWith(name: trimmed);
+        setState(() => _activeSection = renamed);
+        widget.onSelectSection(renamed);
       }
     }
   }
@@ -69,12 +100,13 @@ class PracticeSectionSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: settings,
+      listenable: widget.settings,
       builder: (context, _) {
         final theme = Theme.of(context);
-        final saved = settings.savedPracticeSectionsFor(filePath);
-        final pagePreset = PracticeSection.forPage(segments, currentPage);
-        final stavePreset = PracticeSection.forStave(segments, currentStripIndex);
+        final saved = widget.settings.savedPracticeSectionsFor(widget.filePath);
+        final pagePreset = PracticeSection.forPage(widget.segments, widget.currentPage);
+        final stavePreset = PracticeSection.forStave(widget.segments, widget.currentStripIndex);
+        final active = _activeSection;
 
         return SafeArea(
           child: ConstrainedBox(
@@ -106,10 +138,11 @@ class PracticeSectionSheet extends StatelessWidget {
                           style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w600),
                         ),
                       ),
-                      if (activeSection != null)
+                      if (active != null)
                         TextButton.icon(
                           onPressed: () {
-                            onSelectSection(null);
+                            setState(() => _activeSection = null);
+                            widget.onSelectSection(null);
                             Navigator.of(context).pop();
                           },
                           icon: const Icon(Icons.close_rounded, size: 18),
@@ -123,19 +156,19 @@ class PracticeSectionSheet extends StatelessWidget {
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                   ),
-                  if (activeSection != null) ...[
+                  if (active != null) ...[
                     const SizedBox(height: 12),
                     Container(
                       width: double.infinity,
                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                       decoration: BoxDecoration(
-                        color: const Color(0x2400E676),
+                        color: AppColors.accentGreen.withValues(alpha: 0.14),
                         borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: const Color(0x8800E676)),
+                        border: Border.all(color: AppColors.accentGreen.withValues(alpha: 0.53)),
                       ),
                       child: Row(
                         children: [
-                          const Icon(Icons.repeat_rounded, color: Color(0xFF00E676), size: 18),
+                          const Icon(Icons.repeat_rounded, color: AppColors.accentGreen, size: 18),
                           const SizedBox(width: 10),
                           Expanded(
                             child: Column(
@@ -143,14 +176,14 @@ class PracticeSectionSheet extends StatelessWidget {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 Text(
-                                  'Active: ${activeSection!.name}',
+                                  'Active: ${active.name}',
                                   style: theme.textTheme.bodyMedium?.copyWith(
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 Text(
-                                  '${activeSection!.describeRange(segments)}'
-                                  '${loopCount > 0 ? ' • Rep ${loopCount + 1}' : ''}',
+                                  '${active.describeRange(widget.segments)}'
+                                  '${widget.loopCount > 0 ? ' • Rep ${widget.loopCount + 1}' : ''}',
                                   style: theme.textTheme.bodySmall?.copyWith(
                                     color: theme.colorScheme.onSurfaceVariant,
                                   ),
@@ -175,29 +208,32 @@ class PracticeSectionSheet extends StatelessWidget {
                       ChoiceChip(
                         avatar: const Icon(Icons.all_inclusive_rounded, size: 16),
                         label: const Text('Full Score (Off)'),
-                        selected: activeSection == null,
+                        selected: active == null,
                         onSelected: (_) {
-                          onSelectSection(null);
+                          setState(() => _activeSection = null);
+                          widget.onSelectSection(null);
                           Navigator.of(context).pop();
                         },
                       ),
                       if (pagePreset != null)
                         ChoiceChip(
                           avatar: const Icon(Icons.description_outlined, size: 16),
-                          label: Text('Current Page (P${currentPage + 1})'),
-                          selected: activeSection?.id == pagePreset.id,
+                          label: Text('Current Page (P${widget.currentPage + 1})'),
+                          selected: active?.id == pagePreset.id,
                           onSelected: (_) {
-                            onSelectSection(pagePreset);
+                            setState(() => _activeSection = pagePreset);
+                            widget.onSelectSection(pagePreset);
                             Navigator.of(context).pop();
                           },
                         ),
                       if (stavePreset != null)
                         ChoiceChip(
                           avatar: const Icon(Icons.view_stream_outlined, size: 16),
-                          label: Text('Current Stave (${currentStripIndex + 1})'),
-                          selected: activeSection?.id == stavePreset.id,
+                          label: Text('Current Stave (${widget.currentStripIndex + 1})'),
+                          selected: active?.id == stavePreset.id,
                           onSelected: (_) {
-                            onSelectSection(stavePreset);
+                            setState(() => _activeSection = stavePreset);
+                            widget.onSelectSection(stavePreset);
                             Navigator.of(context).pop();
                           },
                         ),
@@ -215,7 +251,7 @@ class PracticeSectionSheet extends StatelessWidget {
                       FilledButton.icon(
                         onPressed: () {
                           Navigator.of(context).pop();
-                          onStartCustomPick();
+                          widget.onStartCustomPick();
                         },
                         icon: const Icon(Icons.add_location_alt_outlined, size: 18),
                         label: const Text('New Custom'),
@@ -240,7 +276,7 @@ class PracticeSectionSheet extends StatelessWidget {
                     )
                   else
                     ...saved.map((sec) {
-                      final isSelected = activeSection?.id == sec.id;
+                      final isSelected = active?.id == sec.id;
                       return Card(
                         margin: const EdgeInsets.only(bottom: 8),
                         color: isSelected
@@ -256,7 +292,9 @@ class PracticeSectionSheet extends StatelessWidget {
                         child: InkWell(
                           borderRadius: BorderRadius.circular(12),
                           onTap: () {
-                            onSelectSection(sec.normalizedForSegments(segments.length));
+                            final normalized = sec.normalizedForSegments(widget.segments.length);
+                            setState(() => _activeSection = normalized);
+                            widget.onSelectSection(normalized);
                             Navigator.of(context).pop();
                           },
                           child: Padding(
@@ -284,7 +322,7 @@ class PracticeSectionSheet extends StatelessWidget {
                                       ),
                                       const SizedBox(height: 2),
                                       Text(
-                                        sec.describeRange(segments),
+                                        sec.describeRange(widget.segments),
                                         style: theme.textTheme.bodySmall?.copyWith(
                                           color: theme.colorScheme.onSurfaceVariant,
                                         ),
@@ -303,9 +341,11 @@ class PracticeSectionSheet extends StatelessWidget {
                                   visualDensity: VisualDensity.compact,
                                   icon: const Icon(Icons.delete_outline_rounded, size: 18),
                                   onPressed: () async {
-                                    await settings.deletePracticeSection(filePath, sec.id);
-                                    if (activeSection?.id == sec.id) {
-                                      onSelectSection(null);
+                                    await widget.settings.deletePracticeSection(widget.filePath, sec.id);
+                                    if (!mounted) return;
+                                    if (_activeSection?.id == sec.id) {
+                                      setState(() => _activeSection = null);
+                                      widget.onSelectSection(null);
                                     }
                                   },
                                 ),

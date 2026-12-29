@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 
 import '../services/audio_sync_service.dart';
+import '../theme/app_colors.dart';
 
 /// Compact pill toggle used in docked reader overlay bars (Boxes, Cursor, Notes, etc.).
 class ReaderMiniOverlayToggle extends StatelessWidget {
@@ -25,16 +26,19 @@ class ReaderMiniOverlayToggle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
+    final fgIdle = translucent ? Colors.white : chrome.foreground;
+    final iconIdle = translucent ? Colors.white70 : chrome.foregroundMuted;
     final bgColor = translucent
         ? (active
             ? Color.alphaBlend(
                 activeColor.withValues(alpha: 0.24),
-                const Color(0x8C141A22),
+                AppColors.overlayPillStrong,
               )
-            : const Color(0x80141A22))
+            : AppColors.overlayPill)
         : (active
-            ? activeColor.withValues(alpha: 0.20)
-            : Colors.white.withValues(alpha: 0.08));
+            ? activeColor.withValues(alpha: 0.18)
+            : chrome.subtleSurface);
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -48,18 +52,20 @@ class ReaderMiniOverlayToggle extends StatelessWidget {
             border: Border.all(
               color: active
                   ? activeColor
-                  : Colors.white.withValues(alpha: translucent ? 0.30 : 0.22),
+                  : (translucent
+                      ? Colors.white.withValues(alpha: 0.30)
+                      : chrome.border),
             ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 14, color: active ? activeColor : Colors.white70),
+              Icon(icon, size: 14, color: active ? activeColor : iconIdle),
               const SizedBox(width: 4),
               Text(
                 label,
                 style: TextStyle(
-                  color: active ? activeColor : Colors.white,
+                  color: active ? activeColor : fgIdle,
                   fontSize: 11.5,
                   fontWeight: FontWeight.w600,
                 ),
@@ -81,15 +87,15 @@ String formatReaderAudioTime(int ms) {
 }
 
 /// Compact transparent overlay bar displayed while recording live sight-reading audio + Mic Follow diagnostics.
+/// Automatically tracks manual cursor drags instead of requiring a manual flag button.
 class SightReadRecordBar extends StatelessWidget {
   final int recordingDurationMs;
-  final int flaggedErrorCount;
+  final int manualDragCount;
   final bool showBoxes;
   final bool showCursor;
   final bool showCursorNotes;
   final bool safeAreaBottom;
   final VoidCallback onStopAndSave;
-  final VoidCallback? onFlagError;
   final VoidCallback? onHide;
   final ValueChanged<bool> onToggleBoxes;
   final ValueChanged<bool> onToggleCursor;
@@ -98,13 +104,12 @@ class SightReadRecordBar extends StatelessWidget {
   const SightReadRecordBar({
     super.key,
     required this.recordingDurationMs,
-    this.flaggedErrorCount = 0,
+    this.manualDragCount = 0,
     required this.showBoxes,
     required this.showCursor,
     this.showCursorNotes = false,
     this.safeAreaBottom = false,
     required this.onStopAndSave,
-    this.onFlagError,
     this.onHide,
     required this.onToggleBoxes,
     required this.onToggleCursor,
@@ -132,10 +137,10 @@ class SightReadRecordBar extends StatelessWidget {
                       child: Container(
                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                         decoration: BoxDecoration(
-                          color: const Color(0x8A141A22),
+                          color: AppColors.overlayPillStrong,
                           borderRadius: BorderRadius.circular(18),
                           border: Border.all(
-                            color: const Color(0xFFFF5252).withValues(alpha: 0.65),
+                            color: AppColors.accentRed.withValues(alpha: 0.65),
                           ),
                         ),
                         child: Row(
@@ -143,7 +148,7 @@ class SightReadRecordBar extends StatelessWidget {
                           children: [
                             const Icon(
                               Icons.fiber_manual_record_rounded,
-                              color: Color(0xFFFF5252),
+                              color: AppColors.accentRed,
                               size: 15,
                             ),
                             const SizedBox(width: 6),
@@ -164,30 +169,51 @@ class SightReadRecordBar extends StatelessWidget {
                       ),
                     ),
                   ),
-                  if (onFlagError != null) ...[
-                    const SizedBox(width: 6),
-                    FilledButton.tonalIcon(
-                      style: FilledButton.styleFrom(
-                        backgroundColor: const Color(0x99261E10),
-                        foregroundColor: const Color(0xFFFFCA28),
-                        side: BorderSide(
-                          color: const Color(0xFFFFCA28).withValues(alpha: 0.55),
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: 'Manual cursor drags are logged automatically as tracking errors',
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: manualDragCount > 0
+                            ? AppColors.accentFlagFill
+                            : AppColors.overlayPillStrong,
+                        borderRadius: BorderRadius.circular(18),
+                        border: Border.all(
+                          color: manualDragCount > 0
+                              ? AppColors.accentYellow.withValues(alpha: 0.60)
+                              : Colors.white.withValues(alpha: 0.25),
                         ),
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                       ),
-                      onPressed: onFlagError,
-                      icon: const Icon(Icons.flag_rounded, size: 15),
-                      label: Text(
-                        flaggedErrorCount > 0 ? 'Flag Jump ($flaggedErrorCount)' : 'Flag Jump',
-                        style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.pan_tool_alt_rounded,
+                            size: 14,
+                            color: manualDragCount > 0
+                                ? AppColors.accentYellow
+                                : Colors.white70,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '$manualDragCount ${manualDragCount == 1 ? 'drag' : 'drags'}',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: manualDragCount > 0
+                                  ? AppColors.accentYellow
+                                  : Colors.white70,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                  ],
+                  ),
                   const SizedBox(width: 6),
                   FilledButton.icon(
                     style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xCCE53935),
+                      backgroundColor: AppColors.accentRecordStop,
                       foregroundColor: Colors.white,
                       visualDensity: VisualDensity.compact,
                       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
@@ -225,7 +251,7 @@ class SightReadRecordBar extends StatelessWidget {
                             : Icons.check_box_outline_blank_rounded,
                         label: 'Boxes',
                         active: showBoxes,
-                        activeColor: const Color(0xFF00E676),
+                        activeColor: AppColors.accentGreen,
                         translucent: true,
                         onTap: () => onToggleBoxes(!showBoxes),
                       ),
@@ -234,7 +260,7 @@ class SightReadRecordBar extends StatelessWidget {
                         icon: Icons.align_horizontal_center_rounded,
                         label: 'Cursor',
                         active: showCursor,
-                        activeColor: const Color(0xFF00E5FF),
+                        activeColor: AppColors.accentCyan,
                         translucent: true,
                         onTap: () => onToggleCursor(!showCursor),
                       ),
@@ -244,7 +270,7 @@ class SightReadRecordBar extends StatelessWidget {
                           icon: Icons.music_note_rounded,
                           label: 'Notes',
                           active: showCursorNotes,
-                          activeColor: const Color(0xFF00E5FF),
+                          activeColor: AppColors.accentCyan,
                           translucent: true,
                           onTap: () => onToggleCursorNotes!(!showCursorNotes),
                         ),
@@ -263,13 +289,15 @@ class SightReadRecordBar extends StatelessWidget {
 
 /// Docked audio playback, seek, speed, boxes/cursor toggle, and video export bar.
 /// Becomes transparent while audio is playing so it does not cover up the score.
-class AudioSyncOverlayBar extends StatelessWidget {
+class AudioSyncOverlayBar extends StatefulWidget {
   final AudioSyncService service;
   final bool showBoxes;
   final bool showCursor;
+  final bool showStrips;
   final bool safeAreaBottom;
   final ValueChanged<bool> onToggleBoxes;
   final ValueChanged<bool> onToggleCursor;
+  final ValueChanged<bool>? onToggleStrips;
   final VoidCallback onTogglePlayPause;
   final ValueChanged<int> onSeek;
   final ValueChanged<double> onSelectSpeed;
@@ -283,9 +311,11 @@ class AudioSyncOverlayBar extends StatelessWidget {
     required this.service,
     required this.showBoxes,
     required this.showCursor,
+    this.showStrips = false,
     this.safeAreaBottom = false,
     required this.onToggleBoxes,
     required this.onToggleCursor,
+    this.onToggleStrips,
     required this.onTogglePlayPause,
     required this.onSeek,
     required this.onSelectSpeed,
@@ -296,21 +326,35 @@ class AudioSyncOverlayBar extends StatelessWidget {
   });
 
   @override
+  State<AudioSyncOverlayBar> createState() => _AudioSyncOverlayBarState();
+}
+
+class _AudioSyncOverlayBarState extends State<AudioSyncOverlayBar> {
+  double? _scrubMs;
+
+  @override
   Widget build(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
+    final service = widget.service;
     final analyzing = service.isAnalyzing;
     final isErr = service.state == AudioSyncState.error;
     final isTransparent = service.isPlaying;
     final dur = math.max(1, service.durationMs);
-    final pos = service.positionMs.clamp(0, dur);
+    final pos = (_scrubMs?.round() ?? service.positionMs).clamp(0, dur);
     final isCustomSpeed = (service.playbackSpeed - 1.0).abs() > 0.001;
+    final barAccent = isTransparent ? AppColors.accentCyan : chrome.accent;
+    final barSuccess = isTransparent ? AppColors.accentGreen : chrome.successAccent;
+    final barErr = isTransparent ? AppColors.accentRedSoft : chrome.dangerAccent;
+    final barFg = isTransparent ? Colors.white : chrome.foreground;
+    final barFgMuted = isTransparent ? Colors.white70 : chrome.foregroundMuted;
 
     final playControl = analyzing
-        ? const Padding(
-            padding: EdgeInsets.all(8),
+        ? Padding(
+            padding: const EdgeInsets.all(8),
             child: SizedBox(
               width: 18,
               height: 18,
-              child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF00E5FF)),
+              child: CircularProgressIndicator(strokeWidth: 2, color: barAccent),
             ),
           )
         : IconButton(
@@ -320,10 +364,10 @@ class AudioSyncOverlayBar extends StatelessWidget {
               service.isPlaying
                   ? Icons.pause_circle_filled_rounded
                   : Icons.play_circle_filled_rounded,
-              color: isErr ? const Color(0xFFFF6B6B) : const Color(0xFF00E5FF),
+              color: isErr ? barErr : barAccent,
               size: 28,
             ),
-            onPressed: isErr ? null : onTogglePlayPause,
+            onPressed: isErr ? null : widget.onTogglePlayPause,
           );
 
     final trackMeta = Column(
@@ -334,8 +378,8 @@ class AudioSyncOverlayBar extends StatelessWidget {
           service.audioName,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-            color: Colors.white,
+          style: TextStyle(
+            color: barFg,
             fontSize: 12,
             fontWeight: FontWeight.w600,
           ),
@@ -347,7 +391,7 @@ class AudioSyncOverlayBar extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           style: TextStyle(
-            color: isErr ? const Color(0xFFFF6B6B) : Colors.white70,
+            color: isErr ? barErr : barFgMuted,
             fontSize: 11,
           ),
         ),
@@ -357,28 +401,28 @@ class AudioSyncOverlayBar extends StatelessWidget {
     final actionButtons = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (onHide != null)
+        if (widget.onHide != null)
           IconButton(
             tooltip: 'Hide Bottom Bar',
             visualDensity: VisualDensity.compact,
-            icon: const Icon(
+            icon: Icon(
               Icons.keyboard_arrow_down_rounded,
               size: 20,
-              color: Colors.white70,
+              color: barFgMuted,
             ),
-            onPressed: onHide,
+            onPressed: widget.onHide,
           ),
         IconButton(
           tooltip: 'Select Different Audio File',
           visualDensity: VisualDensity.compact,
-          icon: const Icon(Icons.folder_open_rounded, size: 18, color: Colors.white70),
-          onPressed: analyzing ? null : onPickAudio,
+          icon: Icon(Icons.folder_open_rounded, size: 18, color: barFgMuted),
+          onPressed: analyzing ? null : widget.onPickAudio,
         ),
         IconButton(
           tooltip: 'Close Audio Sync',
           visualDensity: VisualDensity.compact,
-          icon: const Icon(Icons.close_rounded, size: 18, color: Colors.white70),
-          onPressed: onClose,
+          icon: Icon(Icons.close_rounded, size: 18, color: barFgMuted),
+          onPressed: widget.onClose,
         ),
       ],
     );
@@ -387,14 +431,14 @@ class AudioSyncOverlayBar extends StatelessWidget {
       decoration: isTransparent
           ? const BoxDecoration(color: Colors.transparent)
           : BoxDecoration(
-              color: const Color(0xB8151A22),
+              color: chrome.overlayBarBackground,
               border: Border(
-                top: BorderSide(color: const Color(0xFF00E5FF).withValues(alpha: 0.35)),
+                top: BorderSide(color: barAccent.withValues(alpha: 0.35)),
               ),
             ),
       child: SafeArea(
         top: false,
-        bottom: safeAreaBottom,
+        bottom: widget.safeAreaBottom,
         child: Padding(
           padding: const EdgeInsets.fromLTRB(10, 5, 8, 6),
           child: Column(
@@ -409,10 +453,10 @@ class AudioSyncOverlayBar extends StatelessWidget {
                             child: Container(
                               padding: const EdgeInsets.only(right: 10),
                               decoration: BoxDecoration(
-                                color: const Color(0x88141A22),
+                                color: AppColors.overlayPillStrong,
                                 borderRadius: BorderRadius.circular(20),
                                 border: Border.all(
-                                  color: const Color(0xFF00E5FF).withValues(alpha: 0.35),
+                                  color: AppColors.accentCyan.withValues(alpha: 0.35),
                                 ),
                               ),
                               child: Row(
@@ -437,7 +481,7 @@ class AudioSyncOverlayBar extends StatelessWidget {
                     const SizedBox(width: 6),
                     Container(
                       decoration: BoxDecoration(
-                        color: const Color(0x80141A22),
+                        color: AppColors.overlayPill,
                         borderRadius: BorderRadius.circular(20),
                         border: Border.all(color: Colors.white.withValues(alpha: 0.22)),
                       ),
@@ -453,9 +497,9 @@ class AudioSyncOverlayBar extends StatelessWidget {
                   child: SliderTheme(
                     data: SliderTheme.of(context).copyWith(
                       trackHeight: 2.5,
-                      activeTrackColor: isTransparent ? const Color(0xFF00E5FF) : null,
-                      inactiveTrackColor: isTransparent ? const Color(0x55141A22) : null,
-                      thumbColor: isTransparent ? const Color(0xFF00E5FF) : null,
+                      activeTrackColor: isTransparent ? AppColors.accentCyan : null,
+                      inactiveTrackColor: isTransparent ? AppColors.overlayTrackInactive : null,
+                      thumbColor: isTransparent ? AppColors.accentCyan : null,
                       thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
                       overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
                     ),
@@ -463,7 +507,11 @@ class AudioSyncOverlayBar extends StatelessWidget {
                       value: pos.toDouble(),
                       min: 0,
                       max: dur.toDouble(),
-                      onChanged: (v) => onSeek(v.round()),
+                      onChanged: (v) => setState(() => _scrubMs = v),
+                      onChangeEnd: (v) {
+                        setState(() => _scrubMs = null);
+                        widget.onSeek(v.round());
+                      },
                     ),
                   ),
                 ),
@@ -478,7 +526,7 @@ class AudioSyncOverlayBar extends StatelessWidget {
                         PopupMenuButton<double>(
                           tooltip: 'Playback Speed',
                           initialValue: service.playbackSpeed,
-                          onSelected: onSelectSpeed,
+                          onSelected: widget.onSelectSpeed,
                           itemBuilder: (ctx) => AudioSyncService.supportedPlaybackSpeeds
                               .map(
                                 (s) => PopupMenuItem<double>(
@@ -507,18 +555,20 @@ class AudioSyncOverlayBar extends StatelessWidget {
                               color: isTransparent
                                   ? (isCustomSpeed
                                       ? Color.alphaBlend(
-                                          const Color(0x3300E5FF),
-                                          const Color(0x8C141A22),
+                                          AppColors.accentCyan.withValues(alpha: 0.20),
+                                          AppColors.overlayPillStrong,
                                         )
-                                      : const Color(0x80141A22))
+                                      : AppColors.overlayPill)
                                   : (isCustomSpeed
-                                      ? const Color(0x3300E5FF)
-                                      : Colors.white.withValues(alpha: 0.08)),
+                                      ? barAccent.withValues(alpha: 0.18)
+                                      : chrome.subtleSurface),
                               borderRadius: BorderRadius.circular(14),
                               border: Border.all(
                                 color: isCustomSpeed
-                                    ? const Color(0xFF00E5FF)
-                                    : Colors.white.withValues(alpha: isTransparent ? 0.30 : 0.22),
+                                    ? barAccent
+                                    : (isTransparent
+                                        ? Colors.white.withValues(alpha: 0.30)
+                                        : chrome.border),
                               ),
                             ),
                             child: Row(
@@ -527,13 +577,13 @@ class AudioSyncOverlayBar extends StatelessWidget {
                                 Icon(
                                   Icons.speed_rounded,
                                   size: 14,
-                                  color: isCustomSpeed ? const Color(0xFF00E5FF) : Colors.white70,
+                                  color: isCustomSpeed ? barAccent : barFgMuted,
                                 ),
                                 const SizedBox(width: 3),
                                 Text(
                                   AudioSyncService.formatSpeedLabel(service.playbackSpeed),
                                   style: TextStyle(
-                                    color: isCustomSpeed ? const Color(0xFF00E5FF) : Colors.white,
+                                    color: isCustomSpeed ? barAccent : barFg,
                                     fontSize: 11.5,
                                     fontWeight: FontWeight.w700,
                                   ),
@@ -544,33 +594,44 @@ class AudioSyncOverlayBar extends StatelessWidget {
                         ),
                         const SizedBox(width: 6),
                         ReaderMiniOverlayToggle(
-                          icon: showBoxes
+                          icon: widget.showBoxes
                               ? Icons.check_box_rounded
                               : Icons.check_box_outline_blank_rounded,
                           label: 'Boxes',
-                          active: showBoxes,
-                          activeColor: const Color(0xFF00E676),
+                          active: widget.showBoxes,
+                          activeColor: barSuccess,
                           translucent: isTransparent,
-                          onTap: () => onToggleBoxes(!showBoxes),
+                          onTap: () => widget.onToggleBoxes(!widget.showBoxes),
                         ),
                         const SizedBox(width: 6),
                         ReaderMiniOverlayToggle(
                           icon: Icons.align_horizontal_center_rounded,
                           label: 'Cursor',
-                          active: showCursor,
-                          activeColor: const Color(0xFF00E5FF),
+                          active: widget.showCursor,
+                          activeColor: barAccent,
                           translucent: isTransparent,
-                          onTap: () => onToggleCursor(!showCursor),
+                          onTap: () => widget.onToggleCursor(!widget.showCursor),
                         ),
+                        if (widget.onToggleStrips != null) ...[
+                          const SizedBox(width: 6),
+                          ReaderMiniOverlayToggle(
+                            icon: Icons.waterfall_chart_rounded,
+                            label: 'Strips',
+                            active: widget.showStrips,
+                            activeColor: barAccent,
+                            translucent: isTransparent,
+                            onTap: () => widget.onToggleStrips!(!widget.showStrips),
+                          ),
+                        ],
                         const SizedBox(width: 6),
                         FilledButton.tonalIcon(
                           style: FilledButton.styleFrom(
-                            backgroundColor: isTransparent ? const Color(0x88141A22) : null,
+                            backgroundColor: isTransparent ? AppColors.overlayPillStrong : null,
                             foregroundColor: isTransparent ? Colors.white : null,
                             visualDensity: VisualDensity.compact,
                             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                           ),
-                          onPressed: onExportVideo,
+                          onPressed: widget.onExportVideo,
                           icon: const Icon(Icons.videocam_rounded, size: 15),
                           label: const Text(
                             'Export Video with Audio',
@@ -605,9 +666,10 @@ class SectionPickerBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final accent = isPickingStart ? const Color(0xFF00E676) : const Color(0xFFFFB74D);
+    final chrome = ReaderChromeTheme.of(context);
+    final accent = isPickingStart ? chrome.successAccent : chrome.warningAccent;
     return Material(
-      color: const Color(0xEB181B20),
+      color: chrome.barBackground,
       borderRadius: BorderRadius.circular(14),
       elevation: 6,
       child: Container(
@@ -631,8 +693,8 @@ class SectionPickerBanner extends StatelessWidget {
               isPickingStart
                   ? 'Step 1/2: Tap score for Loop START'
                   : 'Step 2/2: Tap score for Loop END',
-              style: const TextStyle(
-                color: Colors.white,
+              style: TextStyle(
+                color: chrome.foreground,
                 fontSize: 12.5,
                 fontWeight: FontWeight.w600,
               ),
@@ -649,7 +711,7 @@ class SectionPickerBanner extends StatelessWidget {
             TextButton(
               style: TextButton.styleFrom(
                 visualDensity: VisualDensity.compact,
-                foregroundColor: Colors.white70,
+                foregroundColor: chrome.foregroundMuted,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               ),
               onPressed: onCancel,

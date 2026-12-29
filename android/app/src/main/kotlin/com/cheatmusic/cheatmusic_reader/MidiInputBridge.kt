@@ -12,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import io.flutter.plugin.common.EventChannel
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Native Android USB / Bluetooth MIDI input bridge using [MidiManager].
@@ -38,6 +39,8 @@ class MidiInputBridge(private val context: Context) {
     )
 
     private val openConnections = ConcurrentHashMap<Int, OpenConnection>()
+    private val openingIds = ConcurrentHashMap.newKeySet<Int>()
+    private val sessionGen = AtomicInteger(0)
     private var deviceCallback: MidiManager.DeviceCallback? = null
 
     @Volatile
@@ -61,29 +64,37 @@ class MidiInputBridge(private val context: Context) {
         val mgr = midiManager
         if (mgr == null) {
             mainHandler.post {
-                sink.error("MIDI_UNSUPPORTED", "This Android device does not support MIDI.", null)
+                try {
+                    sink.error("MIDI_UNSUPPORTED", "This Android device does not support MIDI.", null)
+                } catch (_: Exception) {}
             }
             return
         }
 
+        val myGen = sessionGen.incrementAndGet()
         eventSink = sink
         listening = true
 
         val cb = object : MidiManager.DeviceCallback() {
             override fun onDeviceAdded(device: MidiDeviceInfo) {
-                if (listening && device.outputPortCount > 0) {
-                    openDevice(mgr, device)
+                if (listening && sessionGen.get() == myGen && device.outputPortCount > 0) {
+                    openDevice(mgr, device, myGen)
                 }
             }
 
             override fun onDeviceRemoved(device: MidiDeviceInfo) {
+                openingIds.remove(device.id)
                 closeDeviceById(device.id)
-                emitDeviceList()
+                emitDeviceList(myGen)
             }
         }
         deviceCallback = cb
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            mgr.registerDeviceCallback(MidiManager.TRANSPORT_MIDI_BYTE_STREAM, { r -> mainHandler.post(r) }, cb)
+            mgr.registerDeviceCallback(
+                MidiManager.TRANSPORT_MIDI_BYTE_STREAM,
+                { r -> mainHandler.post(r) },
+                cb
+            )
         } else {
             @Suppress("DEPRECATION")
             mgr.registerDeviceCallback(cb, mainHandler)
@@ -92,17 +103,19 @@ class MidiInputBridge(private val context: Context) {
         // Open all currently attached MIDI keyboards/controllers.
         val infos = getAllDeviceInfos(mgr).filter { it.outputPortCount > 0 }
         if (infos.isEmpty()) {
-            emitDeviceList()
+            emitDeviceList(myGen)
         } else {
             for (info in infos) {
-                openDevice(mgr, info)
+                openDevice(mgr, info, myGen)
             }
         }
     }
 
     fun stopListening() {
+        sessionGen.incrementAndGet()
         listening = false
         eventSink = null
+        openingIds.clear()
         val cb = deviceCallback
         deviceCallback = null
         if (cb != null) {
@@ -136,25 +149,31 @@ class MidiInputBridge(private val context: Context) {
         return "MIDI Device #${info.id}"
     }
 
-    private fun openDevice(mgr: MidiManager, info: MidiDeviceInfo) {
-        if (openConnections.containsKey(info.id)) return
+    private fun openDevice(mgr: MidiManager, info: MidiDeviceInfo, myGen: Int) {
+        if (openConnections.containsKey(info.id) || !openingIds.add(info.id)) return
         val name = deviceDisplayName(info)
         mgr.openDevice(
             info,
             { device ->
-                if (device == null || !listening) {
+                openingIds.remove(info.id)
+                if (device == null || !listening || sessionGen.get() != myGen) {
                     try { device?.close() } catch (_: Exception) {}
                     return@openDevice
                 }
-                val ports = mutableListOf<MidiOutputPort>()
-                val parser = MidiStreamParser { isNoteOn, note, velocity, channel ->
-                    emitNoteEvent(isNoteOn, note, velocity, channel, name)
+                if (openConnections.containsKey(info.id)) {
+                    try { device.close() } catch (_: Exception) {}
+                    return@openDevice
                 }
+                val ports = mutableListOf<MidiOutputPort>()
                 for (portIdx in 0 until info.outputPortCount) {
                     val port = device.openOutputPort(portIdx) ?: continue
+                    // Dedicated parser per output port so running status never interleaves across ports.
+                    val parser = MidiStreamParser { isNoteOn, note, velocity, channel ->
+                        emitNoteEvent(myGen, isNoteOn, note, velocity, channel, name)
+                    }
                     port.connect(object : MidiReceiver() {
                         override fun onSend(msg: ByteArray, offset: Int, count: Int, timestamp: Long) {
-                            if (listening) {
+                            if (listening && sessionGen.get() == myGen) {
                                 parser.feed(msg, offset, count)
                             }
                         }
@@ -164,8 +183,18 @@ class MidiInputBridge(private val context: Context) {
                 if (ports.isEmpty()) {
                     try { device.close() } catch (_: Exception) {}
                 } else {
-                    openConnections[info.id] = OpenConnection(info, device, ports, name)
-                    emitDeviceList()
+                    val prev = openConnections.putIfAbsent(
+                        info.id,
+                        OpenConnection(info, device, ports, name)
+                    )
+                    if (prev != null) {
+                        for (p in ports) {
+                            try { p.close() } catch (_: Exception) {}
+                        }
+                        try { device.close() } catch (_: Exception) {}
+                    } else {
+                        emitDeviceList(myGen)
+                    }
                 }
             },
             mainHandler
@@ -180,11 +209,11 @@ class MidiInputBridge(private val context: Context) {
         try { conn.device.close() } catch (_: Exception) {}
     }
 
-    private fun emitDeviceList() {
+    private fun emitDeviceList(myGen: Int) {
         val sink = eventSink ?: return
         val names = openConnections.values.map { it.name }.distinct()
         mainHandler.post {
-            if (listening) {
+            if (listening && sessionGen.get() == myGen && eventSink === sink) {
                 try {
                     sink.success(mapOf("type" to "devices", "devices" to names))
                 } catch (_: Exception) {}
@@ -193,6 +222,7 @@ class MidiInputBridge(private val context: Context) {
     }
 
     private fun emitNoteEvent(
+        myGen: Int,
         isNoteOn: Boolean,
         note: Int,
         velocity: Int,
@@ -209,7 +239,7 @@ class MidiInputBridge(private val context: Context) {
             "timestampMs" to System.currentTimeMillis()
         )
         mainHandler.post {
-            if (listening) {
+            if (listening && sessionGen.get() == myGen && eventSink === sink) {
                 try {
                     sink.success(payload)
                 } catch (_: Exception) {}

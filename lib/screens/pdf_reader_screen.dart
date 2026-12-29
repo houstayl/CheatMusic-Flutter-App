@@ -5,8 +5,10 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 
+import '../models/score_last_position.dart';
 import '../services/library_service.dart';
 import '../services/settings_service.dart';
+import '../theme/app_colors.dart';
 import '../widgets/score_switcher_sheet.dart';
 import 'cmusic_reader_screen.dart';
 
@@ -29,9 +31,12 @@ class PdfReaderScreen extends StatefulWidget {
 
 class _PdfReaderScreenState extends State<PdfReaderScreen> {
   final PdfViewerController _controller = PdfViewerController();
+  final FocusNode _keyboardFocusNode = FocusNode();
   bool _hudVisible = true;
   bool _fullScreen = false;
+  bool _restoringInitialPage = true;
   int _currentPage = 1;
+  int? _scrubbingPage;
   int _pageCount = 0;
   List<String> _siblingPaths = const [];
 
@@ -103,8 +108,38 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
 
   @override
   void dispose() {
+    if (_pageCount > 0 && !_restoringInitialPage) {
+      unawaited(
+        widget.settings.saveLastPosition(
+          widget.filePath,
+          ScoreLastPosition(pageIndex: (_currentPage - 1).clamp(0, _pageCount - 1)),
+        ),
+      );
+    }
+    _keyboardFocusNode.dispose();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     super.dispose();
+  }
+
+  void _handleKeyEvent(KeyEvent event) {
+    if (event is! KeyDownEvent || _pageCount <= 0) return;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.pageDown ||
+        key == LogicalKeyboardKey.space) {
+      if (_currentPage < _pageCount) {
+        unawaited(_controller.goToPage(pageNumber: _currentPage + 1));
+      }
+    } else if (key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.pageUp) {
+      if (_currentPage > 1) {
+        unawaited(_controller.goToPage(pageNumber: _currentPage - 1));
+      }
+    } else if (key == LogicalKeyboardKey.escape && _fullScreen) {
+      _setFullScreen(false);
+    }
   }
 
   void _setFullScreen(bool enabled) {
@@ -126,36 +161,64 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
   @override
   Widget build(BuildContext context) {
     final title = p.basenameWithoutExtension(widget.filePath);
+    final chrome = ReaderChromeTheme.of(context);
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF14161A),
-      body: Stack(
-        children: [
-          PdfViewer.file(
-            widget.filePath,
-            controller: _controller,
-            params: PdfViewerParams(
-              backgroundColor: const Color(0xFF14161A),
-              onGeneralTap: (context, controller, details) {
-                if (details.type == PdfViewerGeneralTapType.tap) {
-                  _toggleHud();
-                  return true;
-                }
-                return false;
-              },
-              onViewerReady: (document, controller) {
-                if (!mounted) return;
-                setState(() {
-                  _pageCount = document.pages.length;
-                  _currentPage = controller.pageNumber ?? 1;
-                });
-              },
-              onPageChanged: (pageNumber) {
-                if (!mounted || pageNumber == null) return;
-                setState(() => _currentPage = pageNumber);
-              },
+    return KeyboardListener(
+      focusNode: _keyboardFocusNode,
+      autofocus: true,
+      onKeyEvent: _handleKeyEvent,
+      child: Scaffold(
+        backgroundColor: chrome.canvasBackground,
+        body: Stack(
+          children: [
+            PdfViewer.file(
+              widget.filePath,
+              controller: _controller,
+              params: PdfViewerParams(
+                backgroundColor: chrome.canvasBackground,
+                onGeneralTap: (context, controller, details) {
+                  if (details.type == PdfViewerGeneralTapType.tap) {
+                    _toggleHud();
+                    return true;
+                  }
+                  return false;
+                },
+                onViewerReady: (document, controller) {
+                  if (!mounted) return;
+                  final total = document.pages.length;
+                  final saved = widget.settings.lastPositionFor(widget.filePath);
+                  final savedPage = saved != null && total > 0
+                      ? (saved.pageIndex + 1).clamp(1, total)
+                      : null;
+                  setState(() {
+                    _pageCount = total;
+                    _currentPage = savedPage ?? (controller.pageNumber ?? 1);
+                  });
+                  if (savedPage != null && savedPage > 1) {
+                    unawaited(
+                      controller.goToPage(pageNumber: savedPage).whenComplete(() {
+                        if (mounted) _restoringInitialPage = false;
+                      }),
+                    );
+                  } else {
+                    _restoringInitialPage = false;
+                  }
+                },
+                onPageChanged: (pageNumber) {
+                  if (!mounted || pageNumber == null) return;
+                  if (_restoringInitialPage) return;
+                  setState(() => _currentPage = pageNumber);
+                  if (_pageCount > 0) {
+                    unawaited(
+                      widget.settings.saveLastPosition(
+                        widget.filePath,
+                        ScoreLastPosition(pageIndex: (pageNumber - 1).clamp(0, _pageCount - 1)),
+                      ),
+                    );
+                  }
+                },
+              ),
             ),
-          ),
 
           // Top HUD bar (View-only badge, no Edit/Add controls)
           Positioned(
@@ -170,9 +233,9 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                 offset: _hudVisible ? Offset.zero : const Offset(0, -1.05),
                 child: Container(
                   decoration: BoxDecoration(
-                    color: const Color(0xE6181B20),
+                    color: chrome.barBackgroundSoft,
                     border: Border(
-                      bottom: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+                      bottom: BorderSide(color: chrome.border),
                     ),
                   ),
                   child: SafeArea(
@@ -183,7 +246,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                         children: [
                           IconButton(
                             tooltip: 'Back to Library',
-                            icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
+                            icon: Icon(Icons.arrow_back_rounded, color: chrome.foreground),
                             onPressed: () => Navigator.of(context).pop(),
                           ),
                           Expanded(
@@ -203,8 +266,10 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                                           Flexible(
                                             child: Text(
                                               title,
-                                              style: const TextStyle(
-                                                color: Colors.white,
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: chrome.foreground,
                                                 fontWeight: FontWeight.w600,
                                                 fontSize: 15,
                                                 height: 1.25,
@@ -213,9 +278,9 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                                           ),
                                           if (_siblingPaths.length > 1) ...[
                                             const SizedBox(width: 2),
-                                            const Icon(
+                                            Icon(
                                               Icons.arrow_drop_down_rounded,
-                                              color: Colors.white70,
+                                              color: chrome.foregroundMuted,
                                               size: 18,
                                             ),
                                           ],
@@ -226,7 +291,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                                             ? '$_pageCount page${_pageCount == 1 ? '' : 's'} • PDF (View Only)'
                                             : 'PDF (View Only)',
                                         style: TextStyle(
-                                          color: Colors.white.withValues(alpha: 0.6),
+                                          color: chrome.foregroundMuted,
                                           fontSize: 11,
                                         ),
                                       ),
@@ -242,7 +307,7 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                               _fullScreen
                                   ? Icons.fullscreen_exit_rounded
                                   : Icons.fullscreen_rounded,
-                              color: Colors.white,
+                              color: chrome.foreground,
                             ),
                             onPressed: () => _setFullScreen(!_fullScreen),
                           ),
@@ -269,9 +334,9 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
                   offset: _hudVisible ? Offset.zero : const Offset(0, 1.05),
                   child: Container(
                     decoration: BoxDecoration(
-                      color: const Color(0xE6181B20),
+                      color: chrome.barBackgroundSoft,
                       border: Border(
-                        top: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+                        top: BorderSide(color: chrome.border),
                       ),
                     ),
                     child: SafeArea(
@@ -287,44 +352,51 @@ class _PdfReaderScreenState extends State<PdfReaderScreen> {
             ),
         ],
       ),
+      ),
     );
   }
 
   Widget _buildBottomScrubber(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
     final isCompact = MediaQuery.sizeOf(context).width < 460;
     final prevBtn = IconButton(
       visualDensity: VisualDensity.compact,
-      icon: const Icon(Icons.chevron_left_rounded, color: Colors.white),
+      icon: Icon(Icons.chevron_left_rounded, color: chrome.foreground),
       onPressed: _currentPage > 1
           ? () => _controller.goToPage(pageNumber: _currentPage - 1)
           : null,
     );
     final nextBtn = IconButton(
       visualDensity: VisualDensity.compact,
-      icon: const Icon(Icons.chevron_right_rounded, color: Colors.white),
+      icon: Icon(Icons.chevron_right_rounded, color: chrome.foreground),
       onPressed: _currentPage < _pageCount
           ? () => _controller.goToPage(pageNumber: _currentPage + 1)
           : null,
     );
+    final displayedPage = _scrubbingPage ?? _currentPage;
     final pageText = Text(
-      'Page $_currentPage of $_pageCount',
-      style: const TextStyle(
-        color: Colors.white,
+      'Page $displayedPage of $_pageCount',
+      style: TextStyle(
+        color: chrome.foreground,
         fontWeight: FontWeight.w500,
         fontSize: 13,
       ),
     );
     final slider = _pageCount > 1
         ? Slider(
-            value: _currentPage.toDouble().clamp(1, _pageCount.toDouble()),
+            value: displayedPage.toDouble().clamp(1, _pageCount.toDouble()),
             min: 1,
             max: _pageCount.toDouble(),
             divisions: _pageCount - 1,
-            label: '$_currentPage',
-            onChanged: (v) {
+            label: '$displayedPage',
+            onChanged: (v) => setState(() => _scrubbingPage = v.round()),
+            onChangeEnd: (v) {
               final target = v.round();
-              setState(() => _currentPage = target);
-              _controller.goToPage(pageNumber: target);
+              setState(() {
+                _scrubbingPage = null;
+                _currentPage = target;
+              });
+              unawaited(_controller.goToPage(pageNumber: target));
             },
           )
         : const SizedBox.shrink();

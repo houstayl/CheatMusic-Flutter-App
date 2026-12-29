@@ -44,15 +44,17 @@ class StripPosition implements Comparable<StripPosition> {
     );
   }
 
+  int get _quantizedFracX => (fracX * 10000).round();
+
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
       other is StripPosition &&
           segmentIndex == other.segmentIndex &&
-          (fracX - other.fracX).abs() < 1e-6;
+          _quantizedFracX == other._quantizedFracX;
 
   @override
-  int get hashCode => Object.hash(segmentIndex, (fracX * 10000).round());
+  int get hashCode => Object.hash(segmentIndex, _quantizedFracX);
 }
 
 /// A loopable practice section along a score's horizontal stave strip.

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/cmusic_models.dart';
 import '../models/color_schemes.dart';
+import '../theme/app_colors.dart';
 
 /// Responsive Edit Inspector:
 /// - Compact bottom sheet on phones (`isSideRail == false`)
@@ -68,7 +69,7 @@ class _EditInspectorState extends State<EditInspector> {
       case 'sharp':
         return 'Sharp (♯)';
       case 'double_sharp':
-        return 'Double Sharp (𝄪)';
+        return 'Double Sharp (♯♯)';
       default:
         return 'Accidental';
     }
@@ -134,22 +135,23 @@ class _EditInspectorState extends State<EditInspector> {
       ],
     );
 
+    final chrome = ReaderChromeTheme.of(context);
     if (widget.isSideRail) {
       return Container(
         width: 300,
         decoration: BoxDecoration(
-          color: const Color(0xF2181B20),
+          color: chrome.inspectorBackground,
           border: Border(
             left: widget.dockOnLeft
                 ? BorderSide.none
-                : BorderSide(color: Colors.white.withValues(alpha: 0.1)),
+                : BorderSide(color: chrome.border),
             right: widget.dockOnLeft
-                ? BorderSide(color: Colors.white.withValues(alpha: 0.1))
+                ? BorderSide(color: chrome.border)
                 : BorderSide.none,
           ),
           boxShadow: [
             BoxShadow(
-              color: Colors.black54,
+              color: chrome.shadow,
               blurRadius: 14,
               offset: Offset(widget.dockOnLeft ? 4 : -4, 0),
             ),
@@ -168,13 +170,13 @@ class _EditInspectorState extends State<EditInspector> {
 
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0xF5181B20),
+        color: chrome.inspectorBackground,
         border: Border(
-          top: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
+          top: BorderSide(color: chrome.border),
         ),
         borderRadius: const BorderRadius.vertical(top: Radius.circular(18)),
-        boxShadow: const [
-          BoxShadow(color: Colors.black54, blurRadius: 16, offset: Offset(0, -4)),
+        boxShadow: [
+          BoxShadow(color: chrome.shadow, blurRadius: 16, offset: const Offset(0, -4)),
         ],
       ),
       child: SafeArea(
@@ -193,16 +195,18 @@ class _EditInspectorState extends State<EditInspector> {
   }
 
   Widget _sectionLabel(BuildContext context, String text) {
+    final chrome = ReaderChromeTheme.of(context);
     return Text(
       text,
       style: Theme.of(context).textTheme.labelMedium?.copyWith(
-            color: Colors.white70,
+            color: chrome.foregroundMuted,
             fontWeight: FontWeight.w600,
           ),
     );
   }
 
   Widget _buildHeader(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
     final letterText = widget.feature.letter.isEmpty
         ? 'Unlabeled'
         : widget.feature.letter.toUpperCase();
@@ -214,7 +218,7 @@ class _EditInspectorState extends State<EditInspector> {
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.1),
+                color: chrome.subtleSurface,
                 borderRadius: BorderRadius.circular(6),
               ),
               child: Text(
@@ -222,8 +226,8 @@ class _EditInspectorState extends State<EditInspector> {
                 maxLines: 1,
                 softWrap: false,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  color: Colors.white,
+                style: TextStyle(
+                  color: chrome.foreground,
                   fontWeight: FontWeight.w600,
                   fontSize: 13,
                 ),
@@ -237,7 +241,7 @@ class _EditInspectorState extends State<EditInspector> {
           visualDensity: VisualDensity.compact,
           constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
           padding: EdgeInsets.zero,
-          icon: const Icon(Icons.delete_outline_rounded, color: Color(0xFFFF6B6B), size: 22),
+          icon: Icon(Icons.delete_outline_rounded, color: chrome.dangerAccent, size: 22),
           onPressed: widget.onDelete,
         ),
         IconButton(
@@ -245,7 +249,7 @@ class _EditInspectorState extends State<EditInspector> {
           visualDensity: VisualDensity.compact,
           constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
           padding: EdgeInsets.zero,
-          icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 22),
+          icon: Icon(Icons.close_rounded, color: chrome.foregroundMuted, size: 22),
           onPressed: widget.onClose,
         ),
       ],
@@ -253,6 +257,7 @@ class _EditInspectorState extends State<EditInspector> {
   }
 
   Widget _buildLetterRow(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
     final current = widget.feature.letter.toLowerCase();
     return Row(
       children: [
@@ -273,7 +278,7 @@ class _EditInspectorState extends State<EditInspector> {
                     color: color,
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(
-                      color: selected ? Colors.white : Colors.transparent,
+                      color: selected ? chrome.foreground : Colors.transparent,
                       width: selected ? 2.5 : 0,
                     ),
                   ),
@@ -299,21 +304,24 @@ class _EditInspectorState extends State<EditInspector> {
         }),
         Padding(
           padding: const EdgeInsets.only(left: 3),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(8),
-            onTap: () => widget.onSetLetter(''),
-            child: Container(
-              width: 34,
-              height: 36,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(8),
-                border: Border.all(
-                  color: current.isEmpty ? Colors.white70 : Colors.transparent,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: () => widget.onSetLetter(''),
+              child: Container(
+                width: 34,
+                height: 36,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: chrome.subtleSurface,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(
+                    color: current.isEmpty ? chrome.foregroundMuted : Colors.transparent,
+                  ),
                 ),
+                child: Icon(Icons.block_rounded, color: chrome.foregroundMuted, size: 17),
               ),
-              child: const Icon(Icons.block_rounded, color: Colors.white70, size: 17),
             ),
           ),
         ),
@@ -322,13 +330,14 @@ class _EditInspectorState extends State<EditInspector> {
   }
 
   Widget _buildAccidentalRow(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
     final current = widget.feature.accidental.toLowerCase();
     const options = [
       ('double_flat', '♭♭'),
       ('flat', '♭'),
       ('natural', '♮'),
       ('sharp', '♯'),
-      ('double_sharp', '𝄪'),
+      ('double_sharp', '♯♯'),
       ('', 'None'),
     ];
     return Row(
@@ -339,29 +348,30 @@ class _EditInspectorState extends State<EditInspector> {
         return Expanded(
           child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 2),
-            child: InkWell(
-              borderRadius: BorderRadius.circular(8),
-              onTap: () => widget.onSetAccidental(value),
-              child: Container(
-                height: 34,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: selected
-                      ? Theme.of(context).colorScheme.primary
-                      : Colors.white.withValues(alpha: 0.09),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 3),
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      style: TextStyle(
-                        color: selected ? Colors.black : Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: value.isEmpty ? 11 : 14,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(8),
+                onTap: () => widget.onSetAccidental(value),
+                child: Container(
+                  height: 34,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: selected ? chrome.accent : chrome.subtleSurface,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 3),
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        style: TextStyle(
+                          color: selected ? chrome.onAccent : chrome.foreground,
+                          fontWeight: FontWeight.w700,
+                          fontSize: value.isEmpty ? 11 : 14,
+                        ),
                       ),
                     ),
                   ),
@@ -519,10 +529,11 @@ class _EdgeNudgePair extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
     return Container(
       padding: EdgeInsets.symmetric(horizontal: compact ? 4 : 8, vertical: 4),
       decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.07),
+        color: chrome.subtleSurface,
         borderRadius: BorderRadius.circular(10),
       ),
       child: Row(
@@ -537,7 +548,7 @@ class _EdgeNudgePair extends StatelessWidget {
                 label,
                 maxLines: 1,
                 style: TextStyle(
-                  color: Colors.white70,
+                  color: chrome.foregroundMuted,
                   fontSize: compact ? 11 : 12,
                   fontWeight: FontWeight.w600,
                 ),
@@ -596,6 +607,7 @@ class _RepeatIconButtonState extends State<_RepeatIconButton> {
 
   @override
   Widget build(BuildContext context) {
+    final chrome = ReaderChromeTheme.of(context);
     return GestureDetector(
       onTapDown: (_) => _startHold(),
       onTapUp: (_) => _stopHold(),
@@ -605,10 +617,10 @@ class _RepeatIconButtonState extends State<_RepeatIconButton> {
         height: widget.size,
         alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.12),
+          color: chrome.subtleSurface,
           borderRadius: BorderRadius.circular(8),
         ),
-        child: Icon(widget.icon, color: Colors.white, size: 20),
+        child: Icon(widget.icon, color: chrome.foreground, size: 20),
       ),
     );
   }

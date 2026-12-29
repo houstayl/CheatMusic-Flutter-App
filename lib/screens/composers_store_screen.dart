@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../models/composer_pack.dart';
 import '../services/composer_catalog_service.dart';
 import '../services/external_link_service.dart';
+import '../theme/app_colors.dart';
 
 /// Browse composer `.cmusic` bundles and open their product pages on cheatmusic.org.
 ///
@@ -51,19 +52,18 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
 
   Future<void> _loadCatalog() async {
     final cached = await _catalogService.loadCachedOrBundled();
-    if (mounted) {
-      setState(() {
-        _packs = cached.packs;
-        _source = cached.source;
-      });
-    }
+    if (!mounted) return;
+    setState(() {
+      _packs = cached.packs;
+      _source = cached.source;
+    });
     if (widget.autoFetchRemote) {
       await _refreshRemote();
     }
   }
 
   Future<void> _refreshRemote({bool forceRefresh = false}) async {
-    if (_refreshing) return;
+    if (_refreshing || !mounted) return;
     setState(() => _refreshing = true);
     try {
       final fresh = await _catalogService.fetchRemote(forceRefresh: forceRefresh);
@@ -91,9 +91,17 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
   }
 
   String _initials(String name) {
-    final parts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
-    if (parts.isEmpty) return '?';
-    if (parts.length == 1) return parts.first.substring(0, 1).toUpperCase();
+    final rawParts = name.trim().split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    if (rawParts.isEmpty) return '?';
+    final parts = rawParts.length > 1 &&
+            (rawParts.last.toLowerCase() == 'collection' ||
+                rawParts.last.toLowerCase() == 'collections')
+        ? rawParts.sublist(0, rawParts.length - 1)
+        : rawParts;
+    if (parts.length == 1) {
+      final word = parts.first;
+      return word.substring(0, word.length >= 2 ? 2 : 1).toUpperCase();
+    }
     return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
   }
 
@@ -188,13 +196,13 @@ class _ComposersStoreScreenState extends State<ComposersStoreScreen> {
                                           vertical: 1.5,
                                         ),
                                         decoration: BoxDecoration(
-                                          color: const Color(0x2600E676),
+                                          color: AppColors.accentGreen.withValues(alpha: 0.15),
                                           borderRadius: BorderRadius.circular(6),
                                         ),
                                         child: const Text(
                                           'Live',
                                           style: TextStyle(
-                                            color: Color(0xFF00E676),
+                                            color: AppColors.accentGreen,
                                             fontSize: 10.5,
                                             fontWeight: FontWeight.w700,
                                           ),

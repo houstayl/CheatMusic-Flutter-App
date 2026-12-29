@@ -18,29 +18,60 @@ class ExternalLinkService {
   static const MethodChannel _channel =
       MethodChannel('com.cheatmusic.cheatmusic_reader/links');
 
+  /// Validate that [url] is a well-formed `http` or `https` URL with a non-empty host
+  /// and no control/whitespace characters, returning the normalized URL string or `null`.
+  static String? validateWebUrl(String url) {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) return null;
+    if (RegExp(r'[\x00-\x1F\x7F\s]').hasMatch(trimmed)) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) return null;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'https' && scheme != 'http') return null;
+    if (uri.host.isEmpty) return null;
+    return uri.toString();
+  }
+
   /// Open [url] in the system browser, falling back to copying the URL to clipboard.
   static Future<bool> openUrl(BuildContext context, String url) async {
+    final safeUrl = validateWebUrl(url);
     bool opened = false;
-    try {
-      if (Platform.isAndroid) {
-        final res = await _channel.invokeMethod<bool>('openUrl', {'url': url});
-        opened = res == true;
-      } else if (Platform.isLinux) {
-        final res = await Process.run('xdg-open', [url]);
-        opened = res.exitCode == 0;
-      } else if (Platform.isMacOS) {
-        final res = await Process.run('open', [url]);
-        opened = res.exitCode == 0;
-      } else if (Platform.isWindows) {
-        final res = await Process.run('cmd', ['/c', 'start', '', url]);
-        opened = res.exitCode == 0;
+    if (safeUrl != null) {
+      try {
+        if (Platform.isAndroid) {
+          final res = await _channel.invokeMethod<bool>('openUrl', {'url': safeUrl});
+          opened = res == true;
+        } else if (Platform.isLinux) {
+          await Process.start(
+            'xdg-open',
+            [safeUrl],
+            mode: ProcessStartMode.detached,
+          );
+          opened = true;
+        } else if (Platform.isMacOS) {
+          await Process.start(
+            'open',
+            [safeUrl],
+            mode: ProcessStartMode.detached,
+          );
+          opened = true;
+        } else if (Platform.isWindows) {
+          // Use rundll32 directly rather than cmd /c start to avoid shell
+          // metacharacter (&, |, ^, %) command injection and broken query URLs.
+          await Process.start(
+            'rundll32.exe',
+            ['url.dll,FileProtocolHandler', safeUrl],
+            mode: ProcessStartMode.detached,
+          );
+          opened = true;
+        }
+      } catch (_) {
+        opened = false;
       }
-    } catch (_) {
-      opened = false;
     }
 
     if (!opened && context.mounted) {
-      await Clipboard.setData(ClipboardData(text: url));
+      await Clipboard.setData(ClipboardData(text: safeUrl ?? url));
       if (context.mounted) {
         ScaffoldMessenger.of(context).clearSnackBars();
         ScaffoldMessenger.of(context).showSnackBar(

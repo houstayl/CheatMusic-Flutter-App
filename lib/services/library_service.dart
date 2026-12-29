@@ -1,15 +1,11 @@
-import 'dart:convert';
+import 'dart:collection';
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:isolate';
 
-import 'package:archive/archive.dart';
-import 'package:crypto/crypto.dart';
+import 'package:archive/archive_io.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
-
-import 'cmusic_archive_service.dart';
 
 enum LibraryItemType { folder, cmusic, pdf }
 
@@ -52,42 +48,69 @@ class LibraryItem {
 
 /// Manages local folder selection, ZIP bundle import, hierarchical browsing, search, and natural sorting.
 class LibraryService {
-  static final Map<String, Uint8List?> _memoryThumbCache = {};
-  static final RegExp _naturalTokenRegex = RegExp(r'\d+|\D+');
-  static final RegExp _leadingZerosRegex = RegExp(r'^0+');
+  static const int _maxZipExtractedFiles = 2000;
+  static const int _maxZipTotalBytes = 2 * 1024 * 1024 * 1024; // 2 GiB cap against zip bombs
 
-  /// Natural case-insensitive string comparison so numbers sort numerically:
-  /// `1, 2, 3, 10, 100, 101` instead of `1, 10, 100, 101, 2, 3`.
+  static bool _isAsciiDigit(int code) => code >= 48 && code <= 57;
+
+  static int _toAsciiLower(int code) =>
+      (code >= 65 && code <= 90) ? (code + 32) : code;
+
+  /// Zero-allocation natural case-insensitive string comparison so numbers sort
+  /// numerically: `1, 2, 3, 10, 100, 101` instead of `1, 10, 100, 101, 2, 3`.
   static int compareNatural(String a, String b) {
-    final matchesA = _naturalTokenRegex.allMatches(a).toList();
-    final matchesB = _naturalTokenRegex.allMatches(b).toList();
-    final minLen = matchesA.length < matchesB.length ? matchesA.length : matchesB.length;
+    final lenA = a.length;
+    final lenB = b.length;
+    int ia = 0;
+    int ib = 0;
     int? zeroPadTieBreak;
 
-    for (var i = 0; i < minLen; i++) {
-      final ca = matchesA[i].group(0)!;
-      final cb = matchesB[i].group(0)!;
-      final aIsDigit = ca.codeUnitAt(0) >= 48 && ca.codeUnitAt(0) <= 57;
-      final bIsDigit = cb.codeUnitAt(0) >= 48 && cb.codeUnitAt(0) <= 57;
+    while (ia < lenA && ib < lenB) {
+      final ca = a.codeUnitAt(ia);
+      final cb = b.codeUnitAt(ib);
+      final aIsDigit = _isAsciiDigit(ca);
+      final bIsDigit = _isAsciiDigit(cb);
 
       if (aIsDigit && bIsDigit) {
-        final na = ca.replaceFirst(_leadingZerosRegex, '');
-        final nb = cb.replaceFirst(_leadingZerosRegex, '');
-        final lenCmp = na.length.compareTo(nb.length);
-        if (lenCmp != 0) return lenCmp;
-        final valCmp = na.compareTo(nb);
-        if (valCmp != 0) return valCmp;
-        if (zeroPadTieBreak == null && ca.length != cb.length) {
-          zeroPadTieBreak = ca.length.compareTo(cb.length);
+        final startA = ia;
+        final startB = ib;
+        while (ia < lenA && _isAsciiDigit(a.codeUnitAt(ia))) {
+          ia++;
+        }
+        while (ib < lenB && _isAsciiDigit(b.codeUnitAt(ib))) {
+          ib++;
+        }
+        int nzA = startA;
+        while (nzA < ia && a.codeUnitAt(nzA) == 48) {
+          nzA++;
+        }
+        int nzB = startB;
+        while (nzB < ib && b.codeUnitAt(nzB) == 48) {
+          nzB++;
+        }
+        final sigLenA = ia - nzA;
+        final sigLenB = ib - nzB;
+        if (sigLenA != sigLenB) return sigLenA.compareTo(sigLenB);
+        for (var k = 0; k < sigLenA; k++) {
+          final diff = a.codeUnitAt(nzA + k) - b.codeUnitAt(nzB + k);
+          if (diff != 0) return diff;
+        }
+        final totalLenA = ia - startA;
+        final totalLenB = ib - startB;
+        if (zeroPadTieBreak == null && totalLenA != totalLenB) {
+          zeroPadTieBreak = totalLenA.compareTo(totalLenB);
         }
       } else {
-        final strCmp = ca.toLowerCase().compareTo(cb.toLowerCase());
-        if (strCmp != 0) return strCmp;
+        final la = _toAsciiLower(ca);
+        final lb = _toAsciiLower(cb);
+        if (la != lb) return la.compareTo(lb);
+        ia++;
+        ib++;
       }
     }
 
-    final countCmp = matchesA.length.compareTo(matchesB.length);
-    if (countCmp != 0) return countCmp;
+    if (ia < lenA) return 1;
+    if (ib < lenB) return -1;
     if (zeroPadTieBreak != null && zeroPadTieBreak != 0) return zeroPadTieBreak;
     final lowerCmp = a.toLowerCase().compareTo(b.toLowerCase());
     return lowerCmp != 0 ? lowerCmp : a.compareTo(b);
@@ -148,9 +171,22 @@ class LibraryService {
     return picked?.path;
   }
 
+  static String _sanitizeTargetFolderName(String? folderName, String zipPath) {
+    final raw = (folderName ?? p.basenameWithoutExtension(zipPath))
+        .replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1F]+'), '_')
+        .trim();
+    // Reject empty, ".", "..", or dot-only names that could escape destinationRoot.
+    final strippedDots = raw.replaceAll('.', '').trim();
+    if (raw.isEmpty || strippedDots.isEmpty || raw == '.' || raw == '..') {
+      return 'Imported Pack';
+    }
+    return raw;
+  }
+
   /// Safely extract all `.cmusic` and `.pdf` files from [zipPath] into
-  /// `<destinationRoot>/<bundleFolder>/`, defending against Zip Slip traversal and skipping
-  /// macOS metadata (`__MACOSX`) and hidden dotfiles.
+  /// `<destinationRoot>/<bundleFolder>/` on a background isolate using streaming
+  /// I/O, defending against Zip Slip traversal, symlinks, zip bombs, and macOS
+  /// metadata (`__MACOSX`) / hidden dotfiles.
   static Future<ZipImportResult> extractZipBundle({
     required String zipPath,
     required String destinationRoot,
@@ -161,78 +197,132 @@ class LibraryService {
       throw FileSystemException('ZIP file not found', zipPath);
     }
 
-    final rawBytes = await zipFile.readAsBytes();
-    final archive = ZipDecoder().decodeBytes(rawBytes);
-
-    final rawFolder = (folderName ?? p.basenameWithoutExtension(zipPath))
-        .replaceAll(RegExp(r'[\\/:*?"<>|]+'), '_')
-        .trim();
-    final safeFolder = rawFolder.isEmpty ? 'Imported Pack' : rawFolder;
-    final targetDir = Directory(p.join(destinationRoot, safeFolder));
+    final safeFolder = _sanitizeTargetFolderName(folderName, zipPath);
+    final rootDir = Directory(destinationRoot);
+    if (!await rootDir.exists()) {
+      await rootDir.create(recursive: true);
+    }
+    final canonicalRoot = p.normalize(rootDir.absolute.path);
+    final targetDir = Directory(p.join(canonicalRoot, safeFolder));
+    final canonicalTarget = p.normalize(targetDir.absolute.path);
+    if (!p.isWithin(canonicalRoot, canonicalTarget)) {
+      throw FileSystemException('Invalid target folder outside library root', safeFolder);
+    }
     if (!await targetDir.exists()) {
       await targetDir.create(recursive: true);
     }
-    final canonicalTarget = p.normalize(targetDir.absolute.path);
 
-    final extracted = <String>[];
-    int cmusicCount = 0;
-    int pdfCount = 0;
+    final result = await Isolate.run(() {
+      final input = InputFileStream(zipPath);
+      final extracted = <String>[];
+      int cmusicCount = 0;
+      int pdfCount = 0;
+      int totalExtractedBytes = 0;
 
-    for (final entry in archive.files) {
-      if (!entry.isFile) continue;
-      final normalizedName = entry.name.replaceAll('\\', '/');
-      final parts = normalizedName.split('/').where((s) => s.isNotEmpty).toList();
-      if (parts.isEmpty) continue;
-      if (parts.any((seg) => seg == '__MACOSX' || seg == '..' || seg == '.' || seg.startsWith('.'))) {
-        continue;
+      try {
+        final archive = ZipDecoder().decodeStream(input);
+        for (final entry in archive.files) {
+          if (!entry.isFile || entry.isSymbolicLink) continue;
+          final normalizedName = entry.name.replaceAll('\\', '/');
+          final parts = normalizedName.split('/').where((s) => s.isNotEmpty).toList();
+          if (parts.isEmpty) continue;
+          if (parts.any((seg) =>
+              seg == '__MACOSX' || seg == '..' || seg == '.' || seg.startsWith('.'))) {
+            continue;
+          }
+
+          final ext = p.extension(parts.last).toLowerCase();
+          if (ext != '.cmusic' && ext != '.pdf') continue;
+
+          if (extracted.length >= _maxZipExtractedFiles) {
+            throw const FormatException(
+              'ZIP bundle exceeds maximum allowed file count ($_maxZipExtractedFiles).',
+            );
+          }
+          if (entry.size > 0 && totalExtractedBytes + entry.size > _maxZipTotalBytes) {
+            throw const FormatException(
+              'ZIP bundle exceeds maximum allowed uncompressed size.',
+            );
+          }
+
+          // Avoid double-nesting when the ZIP already wraps all files in a folder matching safeFolder.
+          final relParts =
+              (parts.length > 1 && parts.first.toLowerCase() == safeFolder.toLowerCase())
+                  ? parts.sublist(1)
+                  : parts;
+          final outPath = p.normalize(p.joinAll([canonicalTarget, ...relParts]));
+          if (!p.isWithin(canonicalTarget, outPath)) {
+            continue;
+          }
+
+          final outFile = File(outPath);
+          outFile.parent.createSync(recursive: true);
+          final outStream = OutputFileStream(outPath);
+          try {
+            entry.writeContent(outStream, freeMemory: true);
+          } finally {
+            outStream.closeSync();
+          }
+
+          final writtenSize = outFile.lengthSync();
+          totalExtractedBytes += writtenSize;
+          if (totalExtractedBytes > _maxZipTotalBytes) {
+            try {
+              outFile.deleteSync();
+            } catch (_) {}
+            throw const FormatException(
+              'ZIP bundle exceeds maximum allowed uncompressed size.',
+            );
+          }
+
+          extracted.add(outFile.path);
+          if (ext == '.cmusic') {
+            cmusicCount++;
+          } else {
+            pdfCount++;
+          }
+        }
+      } finally {
+        input.closeSync();
       }
 
-      final ext = p.extension(parts.last).toLowerCase();
-      if (ext != '.cmusic' && ext != '.pdf') continue;
-
-      // Avoid double-nesting when the ZIP already wraps all files in a folder matching safeFolder.
-      final relParts = (parts.length > 1 && parts.first.toLowerCase() == safeFolder.toLowerCase())
-          ? parts.sublist(1)
-          : parts;
-      final outPath = p.normalize(p.joinAll([canonicalTarget, ...relParts]));
-      if (!p.isWithin(canonicalTarget, outPath)) {
-        continue;
-      }
-
-      final outFile = File(outPath);
-      await outFile.parent.create(recursive: true);
-      await outFile.writeAsBytes(entry.content, flush: true);
-      extracted.add(outFile.path);
-      if (ext == '.cmusic') {
-        cmusicCount++;
-      } else {
-        pdfCount++;
-      }
-    }
+      return (
+        extracted: extracted,
+        cmusicCount: cmusicCount,
+        pdfCount: pdfCount,
+      );
+    });
 
     return ZipImportResult(
       targetDirectory: targetDir.path,
-      extractedFiles: extracted,
-      cmusicCount: cmusicCount,
-      pdfCount: pdfCount,
+      extractedFiles: result.extracted,
+      cmusicCount: result.cmusicCount,
+      pdfCount: result.pdfCount,
     );
   }
 
   /// Convert a `file://` URI or Android primary external-storage tree URI into a filesystem path.
+  /// Returns `null` for unsupported SAF providers rather than a broken `content://` string.
   static String? _uriToReadablePath(Uri uri) {
     if (uri.scheme == 'file') {
       return uri.toFilePath();
     }
-    // Android SAF tree URI for primary storage:
+    // Android SAF tree URI for primary/removable storage:
     // content://com.android.externalstorage.documents/tree/primary%3AMusic%2FSheets
     if (uri.scheme == 'content' && uri.host == 'com.android.externalstorage.documents') {
-      final decoded = Uri.decodeComponent(uri.path);
-      final treeIdx = decoded.indexOf('/tree/');
-      if (treeIdx != -1) {
-        final spec = decoded.substring(treeIdx + '/tree/'.length);
+      final segments = uri.pathSegments;
+      final treeIdx = segments.indexOf('tree');
+      if (treeIdx != -1 && treeIdx + 1 < segments.length) {
+        final spec = Uri.decodeComponent(segments[treeIdx + 1]);
         if (spec.startsWith('primary:')) {
           final rel = spec.substring('primary:'.length);
           return rel.isEmpty ? '/storage/emulated/0' : '/storage/emulated/0/$rel';
+        }
+        if (spec.startsWith('home:')) {
+          final rel = spec.substring('home:'.length);
+          return rel.isEmpty
+              ? '/storage/emulated/0/Documents'
+              : '/storage/emulated/0/Documents/$rel';
         }
         final colonIdx = spec.indexOf(':');
         if (colonIdx != -1) {
@@ -241,6 +331,10 @@ class LibraryService {
           return rel.isEmpty ? '/storage/$volume' : '/storage/$volume/$rel';
         }
       }
+      return null;
+    }
+    if (uri.scheme == 'content') {
+      return null;
     }
     return uri.toString();
   }
@@ -256,8 +350,8 @@ class LibraryService {
         final name = p.basename(entity.path);
         if (name.startsWith('.')) continue;
 
-        final stat = await entity.stat();
         if (entity is Directory) {
+          final stat = await entity.stat();
           items.add(LibraryItem(
             path: entity.path,
             name: name,
@@ -267,23 +361,15 @@ class LibraryService {
           ));
         } else if (entity is File) {
           final ext = p.extension(name).toLowerCase();
-          if (ext == '.cmusic') {
-            items.add(LibraryItem(
-              path: entity.path,
-              name: name,
-              type: LibraryItemType.cmusic,
-              modified: stat.modified,
-              sizeBytes: stat.size,
-            ));
-          } else if (ext == '.pdf') {
-            items.add(LibraryItem(
-              path: entity.path,
-              name: name,
-              type: LibraryItemType.pdf,
-              modified: stat.modified,
-              sizeBytes: stat.size,
-            ));
-          }
+          if (ext != '.cmusic' && ext != '.pdf') continue;
+          final stat = await entity.stat();
+          items.add(LibraryItem(
+            path: entity.path,
+            name: name,
+            type: ext == '.cmusic' ? LibraryItemType.cmusic : LibraryItemType.pdf,
+            modified: stat.modified,
+            sizeBytes: stat.size,
+          ));
         }
       }
     } catch (_) {
@@ -295,36 +381,61 @@ class LibraryService {
   }
 
   /// Recursively find all `.cmusic` and `.pdf` files under [rootDirs], optionally filtered by [query].
+  /// Uses iterative BFS with per-directory error isolation so a single unreadable subfolder
+  /// (e.g. `Android/data`) never aborts the rest of the scan.
   static Future<List<LibraryItem>> scanAllFiles(
     List<String> rootDirs, {
     String query = '',
   }) async {
     final q = query.trim().toLowerCase();
     final results = <LibraryItem>[];
-    final seen = <String>{};
+    final seenFiles = <String>{};
+    final visitedDirs = <String>{};
+    final queue = Queue<Directory>();
 
     for (final root in rootDirs) {
-      final dir = Directory(root);
-      if (!await dir.exists()) continue;
+      final normalized = p.normalize(root);
+      if (visitedDirs.add(normalized)) {
+        final dir = Directory(normalized);
+        if (await dir.exists()) {
+          queue.add(dir);
+        }
+      }
+    }
+
+    while (queue.isNotEmpty) {
+      final current = queue.removeFirst();
       try {
-        await for (final entity in dir.list(recursive: true, followLinks: false)) {
-          if (entity is! File) continue;
-          if (!seen.add(entity.path)) continue;
+        await for (final entity in current.list(followLinks: false)) {
           final name = p.basename(entity.path);
           if (name.startsWith('.')) continue;
-          final ext = p.extension(name).toLowerCase();
-          if (ext != '.cmusic' && ext != '.pdf') continue;
-          if (q.isNotEmpty && !name.toLowerCase().contains(q)) continue;
-          final stat = await entity.stat();
-          results.add(LibraryItem(
-            path: entity.path,
-            name: name,
-            type: ext == '.cmusic' ? LibraryItemType.cmusic : LibraryItemType.pdf,
-            modified: stat.modified,
-            sizeBytes: stat.size,
-          ));
+
+          if (entity is Directory) {
+            final normalizedDir = p.normalize(entity.path);
+            if (visitedDirs.add(normalizedDir)) {
+              queue.add(entity);
+            }
+          } else if (entity is File) {
+            final normalizedFile = p.normalize(entity.path);
+            if (!seenFiles.add(normalizedFile)) continue;
+            final ext = p.extension(name).toLowerCase();
+            if (ext != '.cmusic' && ext != '.pdf') continue;
+            if (q.isNotEmpty && !name.toLowerCase().contains(q)) continue;
+            try {
+              final stat = await entity.stat();
+              results.add(LibraryItem(
+                path: entity.path,
+                name: name,
+                type: ext == '.cmusic' ? LibraryItemType.cmusic : LibraryItemType.pdf,
+                modified: stat.modified,
+                sizeBytes: stat.size,
+              ));
+            } catch (_) {}
+          }
         }
-      } catch (_) {}
+      } catch (_) {
+        // Skip unreadable subdirectory without aborting sibling folders.
+      }
     }
 
     results.sort((a, b) => compareItems(a, b, foldersFirst: false));
@@ -346,37 +457,5 @@ class LibraryService {
       modified: stat.modified,
       sizeBytes: stat.size,
     );
-  }
-
-  /// Return cached thumbnail PNG bytes for a `.cmusic` file (page 0).
-  static Future<Uint8List?> getCmusicThumbnail(String filePath, DateTime modified) async {
-    final key = '${filePath}_${modified.millisecondsSinceEpoch}';
-    if (_memoryThumbCache.containsKey(key)) {
-      return _memoryThumbCache[key];
-    }
-
-    try {
-      final tempDir = await getTemporaryDirectory();
-      final thumbDir = Directory(p.join(tempDir.path, 'cmusic_thumbs'));
-      if (!await thumbDir.exists()) {
-        await thumbDir.create(recursive: true);
-      }
-      final hash = md5.convert(utf8.encode(key)).toString();
-      final thumbFile = File(p.join(thumbDir.path, '$hash.png'));
-      if (await thumbFile.exists()) {
-        final cached = await thumbFile.readAsBytes();
-        _memoryThumbCache[key] = cached;
-        return cached;
-      }
-
-      final extracted = await CmusicArchiveSession.extractFirstPagePng(filePath);
-      if (extracted != null) {
-        await thumbFile.writeAsBytes(extracted);
-      }
-      _memoryThumbCache[key] = extracted;
-      return extracted;
-    } catch (_) {
-      return null;
-    }
   }
 }

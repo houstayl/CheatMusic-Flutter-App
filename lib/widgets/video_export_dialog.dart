@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/practice_section.dart';
 import '../services/audio_sync_service.dart';
+import '../theme/app_colors.dart';
 
 /// Modal bottom sheet to convert a `.cmusic` score + synced audio file into a
 /// smooth 30 FPS scrolling-score `.mp4` video saved to `Movies/CheatMusic/`.
@@ -19,6 +20,7 @@ class VideoExportSheet extends StatefulWidget {
     required bool showPlayedNoteBoxes,
     required bool exportSectionOnly,
     required void Function(VideoExportProgress) onProgress,
+    required bool Function() isCancelled,
   }) onStartExport;
 
   const VideoExportSheet({
@@ -43,6 +45,7 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
   bool _sectionOnly = false;
 
   bool _exporting = false;
+  bool _cancelling = false;
   double _progress = 0.0;
   String _stage = '';
   String? _error;
@@ -66,6 +69,7 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
   Future<void> _runExport() async {
     setState(() {
       _exporting = true;
+      _cancelling = false;
       _progress = 0.01;
       _stage = 'Preparing score pages...';
       _error = null;
@@ -79,6 +83,7 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
         showPlayhead: _showPlayhead,
         showPlayedNoteBoxes: _showBoxes,
         exportSectionOnly: _sectionOnly && widget.activeSection != null,
+        isCancelled: () => _cancelling || !mounted,
         onProgress: (p) {
           if (!mounted) return;
           setState(() {
@@ -90,6 +95,7 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
       if (mounted) {
         setState(() {
           _exporting = false;
+          _cancelling = false;
           _progress = 1.0;
           _stage = 'Video saved!';
           _result = res;
@@ -99,6 +105,7 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
       if (mounted) {
         setState(() {
           _exporting = false;
+          _cancelling = false;
           _error = e.toString().replaceFirst('PlatformException(', '').replaceAll(')', '');
         });
       }
@@ -165,16 +172,16 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(14),
                     decoration: BoxDecoration(
-                      color: const Color(0x2400E676),
+                      color: AppColors.accentGreen.withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: const Color(0x8800E676)),
+                      border: Border.all(color: AppColors.accentGreen.withValues(alpha: 0.53)),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Row(
                           children: [
-                            const Icon(Icons.check_circle_rounded, color: Color(0xFF00E676)),
+                            const Icon(Icons.check_circle_rounded, color: AppColors.accentGreen),
                             const SizedBox(width: 8),
                             Expanded(
                               child: Text(
@@ -245,11 +252,17 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
                   Align(
                     alignment: Alignment.centerRight,
                     child: OutlinedButton.icon(
-                      onPressed: () async {
-                        await widget.audioService.cancelVideoExport();
-                      },
+                      onPressed: _cancelling
+                          ? null
+                          : () async {
+                              setState(() {
+                                _cancelling = true;
+                                _stage = 'Cancelling export...';
+                              });
+                              await widget.audioService.cancelVideoExport();
+                            },
                       icon: const Icon(Icons.cancel_outlined, size: 18),
-                      label: const Text('Cancel Export'),
+                      label: Text(_cancelling ? 'Cancelling...' : 'Cancel Export'),
                     ),
                   ),
                 ] else ...[
@@ -301,7 +314,7 @@ class _VideoExportSheetState extends State<VideoExportSheet> {
                     const SizedBox(height: 8),
                     Text(
                       _error!,
-                      style: const TextStyle(color: Color(0xFFFF6B6B), fontSize: 12.5),
+                      style: const TextStyle(color: AppColors.accentRedSoft, fontSize: 12.5),
                     ),
                   ],
                   const SizedBox(height: 14),

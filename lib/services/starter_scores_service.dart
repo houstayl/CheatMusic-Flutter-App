@@ -38,10 +38,24 @@ class StarterScoresService {
     for (final assetPath in starterAssetPaths) {
       final fileName = p.basename(assetPath);
       final outFile = File(p.join(targetDir.path, fileName));
-      if (!await outFile.exists()) {
+      final needsWrite = !await outFile.exists() || (await outFile.length()) == 0;
+      if (needsWrite) {
         final data = await assetBundle.load(assetPath);
         final bytes = data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-        await outFile.writeAsBytes(bytes, flush: true);
+        final tmpFile = File(
+          '${outFile.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
+        );
+        try {
+          await tmpFile.writeAsBytes(bytes, flush: true);
+          await tmpFile.rename(outFile.path);
+        } catch (_) {
+          if (await tmpFile.exists()) {
+            try {
+              await tmpFile.delete();
+            } catch (_) {}
+          }
+          rethrow;
+        }
       }
       installed.add(outFile.path);
     }
@@ -64,10 +78,10 @@ class StarterScoresService {
       final files = await installIntoDirectory(starterDir);
       if (files.isEmpty) return null;
 
-      await prefs.setBool(_kSeededKey, true);
       if (settings.rootDirectories.isEmpty || force) {
         await settings.addRootDirectory(starterDir.path, userSelected: false);
       }
+      await prefs.setBool(_kSeededKey, true);
       return starterDir.path;
     } catch (_) {
       return null;
